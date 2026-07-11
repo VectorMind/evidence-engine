@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from even import __version__
-from even.catalog import catalog_status_report, create_catalog, wipe_catalog
+from even.catalog import backup_state, create_catalog, restore_state, wipe_catalog, workspace_status_report
 from even.entities import (
     ALIAS_KINDS,
     ENTITY_KINDS,
@@ -56,7 +56,7 @@ from even.media import (
     inspect_folder_to_catalog,
 )
 from even.parse import ParseOptions, parse_folder_to_catalog
-from even.paths import catalog_path, reports_root, results_root, workspace_root
+from even.paths import catalog_path, reports_root, results_root, state_path, workspace_root
 from even.references import attach_hit_refs
 from even.results import CommandRun
 from even.routing import RoutingIndexOptions, index_routing, list_representatives
@@ -152,6 +152,7 @@ def _base_payload(command: str) -> dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "workspace_root": str(workspace_root()),
         "catalog_path": str(catalog_path()),
+        "state_path": str(state_path()),
     }
 
 
@@ -177,16 +178,30 @@ def catalog_create(_: argparse.Namespace) -> int:
 
 def catalog_status(_: argparse.Namespace) -> int:
     payload = _base_payload("catalog status")
-    payload.update(catalog_status_report())
+    payload.update(workspace_status_report())
     _emit(payload)
     return 0 if payload["status"] in {"current", "missing", "stale"} else 1
 
 
-def catalog_wipe(_: argparse.Namespace) -> int:
+def catalog_wipe(args: argparse.Namespace) -> int:
     payload = _base_payload("catalog wipe")
-    payload.update(wipe_catalog())
+    payload.update(wipe_catalog(include_state=args.include_state, force=args.force))
     _emit(payload)
-    return 0
+    return 0 if payload["status"] in {"wiped", "missing"} else 1
+
+
+def catalog_backup_state(args: argparse.Namespace) -> int:
+    payload = _base_payload("catalog backup-state")
+    payload.update(backup_state(Path(args.output), force=args.force))
+    _emit(payload)
+    return 0 if payload["status"] == "ok" else 1
+
+
+def catalog_restore_state(args: argparse.Namespace) -> int:
+    payload = _base_payload("catalog restore-state")
+    payload.update(restore_state(Path(args.backup), force=args.force))
+    _emit(payload)
+    return 0 if payload["status"] == "ok" else 1
 
 
 def health(_: argparse.Namespace) -> int:
@@ -757,7 +772,35 @@ def build_parser() -> argparse.ArgumentParser:
     catalog_wipe_parser = catalog_sub.add_parser(
         "wipe", help="Delete the workspace catalog database."
     )
+    catalog_wipe_parser.add_argument(
+        "--include-state",
+        action="store_true",
+        help="Also destroy durable state (entities, review history, evidence ledger).",
+    )
+    catalog_wipe_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Required together with --include-state to confirm destroying durable state.",
+    )
     catalog_wipe_parser.set_defaults(handler=catalog_wipe)
+
+    catalog_backup_state_parser = catalog_sub.add_parser(
+        "backup-state", help="Back up the durable state store to a SQLite file."
+    )
+    catalog_backup_state_parser.add_argument("output", help="Backup output file path.")
+    catalog_backup_state_parser.add_argument(
+        "--force", action="store_true", help="Overwrite an existing output file."
+    )
+    catalog_backup_state_parser.set_defaults(handler=catalog_backup_state)
+
+    catalog_restore_state_parser = catalog_sub.add_parser(
+        "restore-state", help="Restore the durable state store from a backup file."
+    )
+    catalog_restore_state_parser.add_argument("backup", help="Backup file path to restore from.")
+    catalog_restore_state_parser.add_argument(
+        "--force", action="store_true", help="Required to confirm overwriting live durable state."
+    )
+    catalog_restore_state_parser.set_defaults(handler=catalog_restore_state)
 
     health_parser = subparsers.add_parser("health", help="Run read-only health checks.")
     health_parser.set_defaults(handler=health)

@@ -4,7 +4,6 @@
 // pages-tree menu has something to show (plan D4).
 import Layout from '../../layout/Layout.astro';
 import DataTable from '../../components/table/DataTable';
-import { catalog } from '../../lib/catalog';
 import {
   DEFAULT_PAGE_SIZE,
   PAGE_SIZES,
@@ -14,14 +13,11 @@ import {
 } from '../../lib/tables';
 
 const spec = TABLES.source_roots;
-const db = catalog();
-const initial = db
-  ? queryPage(spec, parsePageQuery(spec, new URLSearchParams()))
-  : null;
+const initial = queryPage(spec, parsePageQuery(spec, new URLSearchParams()));
 ---
 <Layout title="Source Roots">
   <h1 class="heading" id="source-roots">Source Roots</h1>
-  {!db || !initial ? (
+  {!initial ? (
     <p>No catalog found. Build one with the <code>even</code> CLI, then reload.</p>
   ) : (
     <DataTable

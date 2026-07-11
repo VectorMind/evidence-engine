@@ -11,7 +11,7 @@
 import type { APIRoute } from 'astro';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
-import { catalog, catalogTableNames } from '../../lib/catalog';
+import { withCatalog, catalogTableNames } from '../../lib/catalog';
 import { REVEALABLE } from '../../lib/tables';
 
 function json(body: unknown, status: number): Response {
@@ -59,13 +59,17 @@ export const POST: APIRoute = async ({ request }) => {
   if (!spec) {
     return json({ error: 'unknown_table' }, 404);
   }
-  const db = catalog();
-  if (!db || !catalogTableNames(db).has(table)) {
+  const row = withCatalog((db) => {
+    if (!catalogTableNames(db).has(table)) {
+      return undefined;
+    }
+    return db
+      .prepare(`SELECT "${spec.pathColumn}" AS path FROM "${table}" WHERE "${spec.idColumn}" = ?`)
+      .get(id) as { path: string | null } | undefined;
+  });
+  if (row === null) {
     return json({ error: 'catalog_missing' }, 503);
   }
-  const row = db
-    .prepare(`SELECT "${spec.pathColumn}" AS path FROM "${table}" WHERE "${spec.idColumn}" = ?`)
-    .get(id) as { path: string | null } | undefined;
   if (!row || !row.path || !fs.existsSync(row.path)) {
     return json({ error: 'path_not_found' }, 404);
   }

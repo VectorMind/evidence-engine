@@ -36,7 +36,7 @@ def test_summary_nodes_catalog_contract(
 
     tables = {table.name for table in load_catalog_tables("corpus_cache")}
     assert "summary_nodes" in tables
-    assert CATALOG_USER_VERSION == 10
+    assert CATALOG_USER_VERSION == 11
 
     assert create_catalog()["status"] == "created"
     with sqlite3.connect(catalog_path()) as conn:

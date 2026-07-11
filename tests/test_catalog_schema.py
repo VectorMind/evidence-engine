@@ -4,9 +4,14 @@ import sqlite3
 
 import pytest
 
-from even.catalog import CATALOG_SCHEMA_VERSION, CATALOG_USER_VERSION, create_catalog
+from even.catalog import (
+    CATALOG_SCHEMA_VERSION,
+    CATALOG_USER_VERSION,
+    STATE_USER_VERSION,
+    create_catalog,
+)
 from even.catalog import load_all_catalog_tables, load_catalog_tables
-from even.paths import catalog_path
+from even.paths import catalog_path, state_path
 
 
 ENTITY_TABLES = {
@@ -23,9 +28,9 @@ ENTITY_TABLES = {
 def test_catalog_contract_declares_entity_layer_tables() -> None:
     tables = {table.name: table for table in load_all_catalog_tables()}
 
-    assert CATALOG_SCHEMA_VERSION == "0.10"
+    assert CATALOG_SCHEMA_VERSION == "0.11"
     assert ENTITY_TABLES <= set(tables)
-    assert CATALOG_USER_VERSION == 10
+    assert CATALOG_USER_VERSION == 11
     assert {column.name for column in tables["entities"].columns} >= {
         "entity_id",
         "entity_kind",
@@ -59,16 +64,28 @@ def test_created_catalog_contains_entity_layer_tables() -> None:
     result = create_catalog()
 
     assert result["status"] == "created"
-    assert ENTITY_TABLES <= set(result["expected_tables"])
+    assert ENTITY_TABLES <= set(result["state"]["expected_tables"])
+    assert ENTITY_TABLES.isdisjoint(result["current"]["expected_tables"])
 
     with sqlite3.connect(catalog_path()) as conn:
-        actual_tables = {
+        current_tables = {
             row[0]
             for row in conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             ).fetchall()
         }
-        user_version = conn.execute("PRAGMA user_version").fetchone()[0]
+        current_user_version = conn.execute("PRAGMA user_version").fetchone()[0]
 
-    assert ENTITY_TABLES <= actual_tables
-    assert user_version == CATALOG_USER_VERSION
+    with sqlite3.connect(state_path()) as conn:
+        state_tables = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        state_user_version = conn.execute("PRAGMA user_version").fetchone()[0]
+
+    assert ENTITY_TABLES.isdisjoint(current_tables)
+    assert ENTITY_TABLES <= state_tables
+    assert current_user_version == CATALOG_USER_VERSION
+    assert state_user_version == STATE_USER_VERSION

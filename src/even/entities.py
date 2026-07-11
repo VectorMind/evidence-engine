@@ -1,10 +1,10 @@
 """Generic Layer-4 entity runtime.
 
-CRUD and review helpers over the catalog tables from ``catalog.yaml``:
-``entities``, ``entity_aliases``, ``entity_evidence_links``, and
-``review_tasks``. Every write goes through this module; the CLI layer never
-runs ad hoc SQL. Links store ``ref: corpus_cache.<table>.<row_id>`` strings
-only, per the Reference Contract in
+CRUD and review helpers over the durable ``corpus_state`` tables from
+``catalog.yaml``: ``entities``, ``entity_aliases``, ``entity_evidence_links``,
+and ``review_tasks``. Every write goes through this module; the CLI layer
+never runs ad hoc SQL. Links store ``ref: corpus_cache.<table>.<row_id>``
+strings only, per the Reference Contract in
 ``specifications/corpus-cache-cli/spec.md`` -- never a copy of the referenced
 row. Producers are humans and the search-assisted ``find_entity_evidence``
 bridge; model-driven proposal pipelines are out of scope here.
@@ -19,7 +19,7 @@ from typing import Any
 import uuid
 
 from even.catalog import ensure_catalog
-from even.db import catalog_connection
+from even.db import state_connection
 from even.references import attach_hit_refs, resolve_ref
 
 ENTITY_KINDS = (
@@ -119,7 +119,7 @@ def add_entity(name: str, options: AddEntityOptions) -> dict[str, Any]:
 
     now = _iso(_utc_now())
     entity_id = _new_id("ent")
-    with catalog_connection() as conn:
+    with state_connection() as conn:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute(
             """
@@ -165,7 +165,7 @@ def list_entities(options: ListEntitiesOptions) -> dict[str, Any]:
     sql = f'SELECT * FROM "entities" {where} ORDER BY created_at DESC LIMIT ?'
     params.append(limit)
 
-    with catalog_connection(read_only=True) as conn:
+    with state_connection(read_only=True) as conn:
         rows = conn.execute(sql, params).fetchall()
     entities = [dict(row) for row in rows]
     return {
@@ -190,7 +190,7 @@ def show_entity(entity_id: str) -> dict[str, Any]:
     if entity is None:
         return {"status": "not_found", "error_kind": "entity_not_found", "entity_id": entity_id}
 
-    with catalog_connection(read_only=True) as conn:
+    with state_connection(read_only=True) as conn:
         aliases = [
             dict(row)
             for row in conn.execute(
@@ -277,7 +277,7 @@ def add_alias(entity_id: str, alias_text: str, options: AddAliasOptions) -> dict
         }
 
     alias_id = _new_id("alias")
-    with catalog_connection() as conn:
+    with state_connection() as conn:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute(
             """
@@ -329,7 +329,7 @@ def add_link(entity_id: str, ref: str, options: AddLinkOptions) -> dict[str, Any
 
     now = _iso(_utc_now())
     link_id = _new_id("link")
-    with catalog_connection() as conn:
+    with state_connection() as conn:
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute(
             """
@@ -374,7 +374,7 @@ def review_target(target_id: str, decision: str) -> dict[str, Any]:
 
     new_status = _REVIEW_DECISIONS[decision]
     now = _iso(_utc_now())
-    with catalog_connection() as conn:
+    with state_connection() as conn:
         conn.execute("PRAGMA foreign_keys = ON")
         if table in _TABLES_WITH_UPDATED_AT:
             cursor = conn.execute(
@@ -424,7 +424,7 @@ def find_entity_evidence(
     proposed_links: list[dict[str, Any]] = []
     if options.propose:
         now = _iso(_utc_now())
-        with catalog_connection() as conn:
+        with state_connection() as conn:
             conn.execute("PRAGMA foreign_keys = ON")
             # Refs the entity already links (any status) are skipped so a
             # re-run of the same query never duplicates links or tasks.
@@ -499,7 +499,7 @@ def _catalog_not_ready(catalog_state: dict[str, Any]) -> dict[str, Any]:
 
 
 def _fetch_entity(entity_id: str) -> dict[str, Any] | None:
-    with catalog_connection(read_only=True) as conn:
+    with state_connection(read_only=True) as conn:
         row = conn.execute('SELECT * FROM "entities" WHERE entity_id = ?', (entity_id,)).fetchone()
     return dict(row) if row is not None else None
 

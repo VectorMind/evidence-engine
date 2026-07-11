@@ -489,6 +489,26 @@ datasets:
     durability: durable_reviewed_meaning
 
     tables:
+      - name: schema_migrations
+        description: >
+          Append-only record of versioned migrations applied to the durable
+          state store, including the v10-to-split-store migration. Each row
+          documents one migration attempt so an interrupted migration can
+          detect what already completed and resume safely.
+        exposures: [sqlite]
+        columns:
+          - {name: migration_id, type: text, description: "Stable migration ID (e.g. v10_to_split_store)."}
+          - {name: description, type: text, description: "Human-readable summary of what this migration does."}
+          - {name: checksum, type: text, description: "Deterministic checksum of the migration's input/plan, so a resumed run can detect it is the same migration."}
+          - {name: status, type: enum, description: "Migration attempt status.", values: [running, completed, failed]}
+          - {name: started_at, type: timestamp, description: "UTC timestamp when this attempt started."}
+          - {name: completed_at, type: timestamp, description: "UTC timestamp when this attempt finished, if it did."}
+          - {name: detail_json, type: json, description: "Row counts, trust markers, and other structured migration detail."}
+        indexes:
+          - name: pk_schema_migrations
+            columns: [migration_id]
+            unique: true
+
       - name: entities
         description: Generic Layer-4 entities reviewed or proposed over lower evidence.
         exposures: [sqlite]

@@ -4,7 +4,6 @@
 // change goes through /api/table/source_items.json (plan D5).
 import Layout from '../../layout/Layout.astro';
 import DataTable from '../../components/table/DataTable';
-import { catalog } from '../../lib/catalog';
 import {
   DEFAULT_PAGE_SIZE,
   PAGE_SIZES,
@@ -14,14 +13,11 @@ import {
 } from '../../lib/tables';
 
 const spec = TABLES.source_items;
-const db = catalog();
-const initial = db
-  ? queryPage(spec, parsePageQuery(spec, new URLSearchParams()))
-  : null;
+const initial = queryPage(spec, parsePageQuery(spec, new URLSearchParams()));
 ---
 <Layout title="Source Items">
   <h1 class="heading" id="source-items">Source Items</h1>
-  {!db || !initial ? (
+  {!initial ? (
     <p>No catalog found. Build one with the <code>even</code> CLI, then reload.</p>
   ) : (
     <DataTable

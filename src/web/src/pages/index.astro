@@ -4,10 +4,16 @@
 // query runs at request time; reloading after a CLI run shows fresh data
 // with no rebuild (plan D5 data-independence).
 import Layout from '../layout/Layout.astro';
-import { catalog, catalogPath, workspaceRoot, tableCount, catalogTableNames } from '../lib/catalog';
+import {
+  withCatalog,
+  withState,
+  catalogPath,
+  statePath,
+  workspaceRoot,
+  tableCount,
+  catalogTableNames,
+} from '../lib/catalog';
 import { formatBytes, formatTimestamp } from '../lib/format';
-
-const db = catalog();
 
 interface RootRow {
   root_label: string;
@@ -25,39 +31,45 @@ interface ScopeRow {
   status: string;
 }
 
-// null means this catalog file predates the table (older schema version) —
-// rendered as "n/a", not a crash. The catalog's contract is wipe-and-rebuild,
+const CURRENT_TABLES = [
+  'source_roots',
+  'source_items',
+  'documents',
+  'document_objects',
+  'valuable_items',
+  'media_assets',
+  'media_observations',
+  'index_scopes',
+  'fts_indexes',
+  'semantic_stores',
+  'image_stores',
+  'summary_nodes',
+];
+const STATE_TABLES = ['entities', 'entity_aliases', 'entity_evidence_links', 'review_tasks'];
+
+// null means this store file predates the table (older schema version) —
+// rendered as "n/a", not a crash. The catalog contract is wipe-and-rebuild,
 // not migrate (see README "Current Status"), so an old cache genuinely can be
-// missing tables a newer viewer expects.
-let counts: Record<string, number | null> = {};
-let missingTables: string[] = [];
+// missing tables a newer viewer expects. `state/state.sqlite` being entirely
+// absent is a separate case (see `stateAvailable` below): current-catalog
+// wipe never removes it, so its absence means the durable store has not been
+// created/migrated yet, not an old schema.
+// Every table starts `null` (rendered as "n/a"), not `undefined`: a table
+// whose store is entirely unavailable never gets its `counts[table]`
+// assignment run at all, and `statValue` only special-cases `null`.
+let counts: Record<string, number | null> = Object.fromEntries(
+  [...CURRENT_TABLES, ...STATE_TABLES].map((table) => [table, null]),
+);
+let missingCurrentTables: string[] = [];
 let roots: RootRow[] = [];
 let scopes: ScopeRow[] = [];
 
-if (db) {
-  const tables = [
-    'source_roots',
-    'source_items',
-    'documents',
-    'document_objects',
-    'valuable_items',
-    'media_assets',
-    'media_observations',
-    'index_scopes',
-    'fts_indexes',
-    'semantic_stores',
-    'image_stores',
-    'summary_nodes',
-    'entities',
-    'entity_aliases',
-    'entity_evidence_links',
-    'review_tasks',
-  ];
+const catalogAvailable = withCatalog((db) => {
   const known = catalogTableNames(db);
-  for (const table of tables) {
+  for (const table of CURRENT_TABLES) {
     counts[table] = tableCount(db, table, known);
     if (counts[table] === null) {
-      missingTables.push(table);
+      missingCurrentTables.push(table);
     }
   }
   if (known.has('source_roots') && known.has('source_root_stats')) {
@@ -79,13 +91,26 @@ if (db) {
       )
       .all() as ScopeRow[];
   }
+  return true;
+}) !== null;
+
+let missingStateTables: string[] = [];
+const stateAvailable = withState((db) => {
+  const known = catalogTableNames(db);
+  for (const table of STATE_TABLES) {
+    counts[table] = tableCount(db, table, known);
+    if (counts[table] === null) {
+      missingStateTables.push(table);
+    }
+  }
+  return true;
+}) !== null;
+
+function statValue(value: number | null | undefined): string {
+  return value === null || value === undefined ? 'n/a' : value.toLocaleString('en-US');
 }
 
-function statValue(value: number | null): string {
-  return value === null ? 'n/a' : value.toLocaleString('en-US');
-}
-
-const sections = db
+const sections = catalogAvailable
   ? [
       { id: 'sources', label: 'Sources' },
       { id: 'evidence', label: 'Evidence' },
@@ -96,7 +121,7 @@ const sections = db
 ---
 <Layout title="Overview" sections={sections}>
   <h1 class="heading" id="overview">Overview</h1>
-  {!db ? (
+  {!catalogAvailable ? (
     <>
       <p>
         No catalog found at <code>{catalogPath()}</code>.
@@ -110,17 +135,38 @@ const sections = db
   ) : (
     <>
       <p class="workspace-line">
-        Workspace <code>{workspaceRoot()}</code> — catalog opened read-only.
+        Workspace <code>{workspaceRoot()}</code> — catalog and durable state opened read-only.
       </p>
 
-      {missingTables.length > 0 && (
+      {missingCurrentTables.length > 0 && (
         <div class="schema-warning">
           <p>
-            This catalog predates {missingTables.length} table{missingTables.length === 1 ? '' : 's'} the
-            viewer expects ({missingTables.join(', ')}) — shown as <code>n/a</code> below.
+            This catalog predates {missingCurrentTables.length} table{missingCurrentTables.length === 1 ? '' : 's'} the
+            viewer expects ({missingCurrentTables.join(', ')}) — shown as <code>n/a</code> below.
             The catalog contract is wipe-and-rebuild, not migrate: run
             <code>even catalog wipe</code> then <code>even catalog create</code> to pick up the
             current schema, then re-run your pipeline commands.
+          </p>
+        </div>
+      )}
+
+      {!stateAvailable && (
+        <div class="schema-warning">
+          <p>
+            No durable state store found at <code>{statePath()}</code> — entity/review data
+            (below) is unavailable, shown as <code>n/a</code>. This is not the same as a
+            missing table in an existing catalog: <code>state/state.sqlite</code> is a
+            separate, protected file that ordinary <code>catalog wipe</code> never touches.
+            Run <code>even catalog create</code> to create it (or migrate an older
+            single-file catalog automatically), then reload.
+          </p>
+        </div>
+      )}
+      {stateAvailable && missingStateTables.length > 0 && (
+        <div class="schema-warning">
+          <p>
+            The durable state store predates {missingStateTables.length} table{missingStateTables.length === 1 ? '' : 's'} the
+            viewer expects ({missingStateTables.join(', ')}) — shown as <code>n/a</code> below.
           </p>
         </div>
       )}

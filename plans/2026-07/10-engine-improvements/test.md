@@ -1,6 +1,6 @@
 # Test Proof: Evidence Engine Trust, Structure, And Retrieval Improvements
 
-Status: Planning review only; implementation proof not yet run.
+Status: Milestones 0-1 implemented and proven below. Milestones 2-8 remain.
 
 ## Planning Checks
 
@@ -162,3 +162,155 @@ regress without documented justification.
 - The `importlib.util` latent bug in `src/even/semantic.py` (see
   `implementation.md`) was worked around in the evaluation runner, not fixed
   in production code — out of scope for this milestone's task list.
+
+## Milestone 1 Proof (2026-07-11)
+
+Environment: same as Milestone 0 (Windows, active virtualenv,
+`docling`/`tantivy`/`fastembed`/`lancedb` all importable). Web viewer checks
+additionally used the project's Node/npm toolchain
+(`src/web/node_modules` already installed).
+
+### v10 -> split-store migration
+
+`tests/test_v10_migration.py` (5 tests, all real assertions, no xfail):
+
+```
+python -m pytest tests/test_v10_migration.py -q
+.....
+5 passed in 3.96s
+```
+
+Covers: full migration without row loss (source/destination counts equal for
+every entity table, `entities`/`entity_evidence_links`/`review_tasks` rows
+readable via `even.entities.show_entity` after migration); idempotent re-run
+(second `create_catalog()` call reports `status: current` with no
+`migration` key, row count unchanged); resume after an interruption
+simulated right before the drop step (state populated + migration recorded,
+current store still a v10 monolith, then `create_catalog()` finishes the
+drop without duplicating state rows); an unresolvable **accepted** link
+aborts migration (`status: failed`, `error_kind:
+unresolvable_accepted_link`, current store left untouched at
+`user_version == 10`); an unresolvable **proposed** link is quarantined and
+reported (`quarantined_links`) but migration still completes and the link
+row is still copied.
+
+Also manually verified against a real, previously-existing legacy workspace
+(this repo's own dev `.cache/`, created before this milestone's code
+existed):
+
+```powershell
+python -c "from even.catalog import create_catalog; import json; print(json.dumps(create_catalog(), indent=2))"
+```
+
+First run: `status: current`, `migration.status: completed`,
+`migration.row_counts` all `{source: N, destination: N}` (no loss),
+`trust_note` present and honest about the migration-time-only trust
+baseline. Re-running the same command: `status: current`, no `migration`
+key (idempotent). `journal_mode` reported `wal` on both `catalog.sqlite` and
+`state.sqlite` afterward.
+
+### WAL verification
+
+Both stores explicitly report `journal_mode` in their status payloads;
+confirmed `wal` on a freshly created workspace, and confirmed the fix that
+makes an *already-current* store (created before this milestone, still in
+default rollback-journal mode) get WAL applied retroactively on the next
+`create_catalog()` call rather than only on first creation (this was a real
+gap caught while testing — see `implementation.md` Follow-Up Risks).
+
+### Backup / restore / wipe --include-state
+
+Isolated end-to-end script (proper `os.chdir()` into an empty temp
+directory — see `implementation.md` for why plain `os.environ` assignment
+isn't sufficient given the repo's own `.env` file):
+
+```
+STEP backup_state
+BACKUP ok 139264
+STEP wipe_catalog include_state
+WIPE wiped {'entities': 1, 'entity_aliases': 0, 'entity_evidence_links': 0, 'entity_classifications': 0, 'entity_attributes': 0, 'entity_relationships': 0, 'review_tasks': 0}
+STEP restore_state
+RESTORE ok {'status': 'ok', 'links_checked': 0, 'unresolved_refs': [], 'unresolved_count': 0}
+STEP list_entities
+ENTITIES_AFTER_RESTORE {'entities_returned': 1} ['Test Org']
+```
+
+Confirms: `backup_state` produces a valid standalone SQLite file;
+`wipe_catalog(include_state=True, force=True)` reports the exact accepted-row
+counts it is about to destroy *before* destroying them; `restore_state`
+validates the backup, restores it, and runs a cross-store integrity check
+with zero unresolved refs; the restored entity is readable again through the
+normal entity runtime.
+
+A first implementation of `backup_state` deadlocked (see
+`implementation.md` for the root cause and fix); this transcript is from the
+corrected version.
+
+### Full suite, lint, and CLI
+
+```
+python -m pytest tests/ -q -rxX
+100 passed, 2 xfailed in 49.08s
+```
+
+Both xfails are narrower than Milestone 0's: `test_ordinary_wipe_preserves_entity_and_link_rows`
+(new, real pass) proves entity/link survival; the remaining xfail
+(`test_ordinary_wipe_still_loses_evidence_hydration_until_occurrence_ledger`)
+is scoped specifically to evidence hydration, which needs Milestone 2.
+
+```
+python -m ruff check src tests evaluation
+All checks passed!
+```
+
+CLI: `even catalog status`, `even catalog wipe --help`, `even catalog
+backup-state --help`, `even catalog restore-state --help` all inspected
+manually; flags and help text match the implementation.
+
+### Web viewer
+
+```
+cd src/web && npx astro check
+Result (19 files): 0 errors, 0 warnings, 4 hints
+npx astro build
+✓ built cleanly
+```
+
+Ran the actual built server (`node dist/server/entry.mjs`) against three
+workspaces and fetched every route with `curl`, inspecting real rendered
+output (not just typecheck):
+
+1. This repo's real dev `.cache/` (both stores present and populated):
+   Overview's Entities section renders `1` (from `state.sqlite`) instead of
+   the pre-fix `n/a`-with-misleading-warning; `/sources/roots`,
+   `/sources/items`, and `/api/table/source_items.json` all returned real
+   rows unaffected by the store split.
+2. A workspace with `catalog.sqlite` present but `state/` entirely absent:
+   before the `statValue` fix, this crashed the whole page with
+   `TypeError: Cannot read properties of undefined (reading
+   'toLocaleString')` (caught in the server log, not the HTTP response —
+   `curl` reported a truncated/partial response). After the fix: HTTP 200,
+   the new "no durable state store found ..." warning renders, every entity
+   stat shows `n/a`, nothing else on the page is affected.
+3. Re-verified the first workspace again after the fix to confirm no
+   regression on the golden path.
+
+### Gaps intentionally left open by Milestone 1
+
+- Occurrence pinning during migration (plan.md's "pin current-at-migration
+  occurrences with audit/trust markers" sub-step) is not implemented — it
+  depends on Milestone 2's `evidence_occurrences` table. Migrated
+  `entity_evidence_links` rows keep their v10 logical ref verbatim; this is
+  stated in the migration's `trust_note` and in
+  `test_ordinary_wipe_still_loses_evidence_hydration_until_occurrence_ledger`.
+- `holder_category` on locked-store errors is always `"unknown"` — see
+  `implementation.md` for why this is an honest limitation, not a stub.
+- Fault-injection testing of a dual-store write failing *between* the
+  durable commit and the current-mapping update (the "durable-first,
+  idempotent-current" pattern the spec requires) is not covered yet: no
+  runtime code in this milestone actually performs a dual-store write of
+  that shape (the migration's copy step is durable-store-only until the
+  final drop; ordinary entity/review writes are state-store-only). This
+  becomes exercisable once Milestone 2 introduces real dual-store producer
+  writes (revision + occurrence in state, then current-mapping update in
+  catalog).

@@ -51,9 +51,21 @@ def model_cache_root() -> Path:
 
 
 def catalog_path() -> Path:
-    """Return the workspace-local SQLite catalog path."""
+    """Return the workspace-local SQLite catalog path (current, rebuildable)."""
 
     return workspace_root() / "catalog" / "catalog.sqlite"
+
+
+def state_path() -> Path:
+    """Return the workspace-local SQLite durable state path.
+
+    Holds the ``corpus_state`` dataset (immutable evidence ledger and Layer-4
+    entities/review state). Unlike ``catalog_path()``, this file survives
+    ordinary ``catalog wipe``; see the Catalog Contract in
+    ``specifications/corpus-cache-cli/spec.md``.
+    """
+
+    return workspace_root() / "state" / "state.sqlite"
 
 
 def results_root() -> Path:
