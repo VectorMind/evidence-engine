@@ -32,10 +32,10 @@ copy it into a fixture.
 
 ## Git Ownership
 
-The maintainer owns all git operations. Assistants and tools must not run
-`git add`, `git commit`, `git push`, branch, or any other history-changing git
-command. Leave finished work in the working tree and let the maintainer review,
-stage, and commit it.
+The maintainer owns the history. Assistants normally commit and push when the
+maintainer asks, or when a plan closes and its checks pass, and keep to the files
+of that work. Unfinished work usually stays in the working tree. Ask before
+rewriting history.
 
 ## Areas
 

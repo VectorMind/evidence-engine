@@ -70,6 +70,13 @@ from even.semantic import (
 
 SCHEMA_VERSION = "0.4"
 
+# Remove only after Milestones 3 and 8 of plans/2026-07/10-engine-improvements.
+SEARCH_NOTICE = (
+    "experimental: document text is indexed only up to its first 500 characters; "
+    "an empty or short result is not evidence of absence. Read the sources directly "
+    "when the answer matters."
+)
+
 
 def _emit(payload: dict[str, Any]) -> None:
     print(json.dumps(payload, indent=2, sort_keys=True))
@@ -146,13 +153,16 @@ def _configure_parse_logging(*, verbose: bool) -> None:
 
 
 def _base_payload(command: str) -> dict[str, Any]:
-    return {
+    payload = {
         "command": command,
         "package_version": __version__,
         "schema_version": SCHEMA_VERSION,
         "workspace_root": str(workspace_root()),
         "catalog_path": str(catalog_path()),
     }
+    if command.startswith("search "):
+        payload["notice"] = SEARCH_NOTICE
+    return payload
 
 
 def _not_implemented(command: str, **extra: Any) -> int:
@@ -1016,7 +1026,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     list_parser.set_defaults(handler=list_representatives_command)
 
-    search = subparsers.add_parser("search", help="Search built indexes.")
+    search = subparsers.add_parser("search", help="Search built indexes (experimental, incomplete text coverage).")
     search_sub = search.add_subparsers(dest="search_command")
     search_text_parser = search_sub.add_parser("text", help="Search with a text query.")
     search_text_parser.add_argument("query", help="Search query.")

@@ -1,5 +1,12 @@
 # Evidence Engine
 
+> **Experimental. Do not rely on its search results.** Measured on 2026-12-19, text
+> search covers only the first 500 characters of each document, so most of a long
+> document cannot be found and an empty result proves nothing. Use it for trials
+> only until Milestones 3 and 8 of the
+> [improvement plan](./plans/2026-07/10-engine-improvements/plan.md) are proven:
+> full-document objects with pages, and the evaluation gates.
+
 Reusable local evidence engine for document and generic media workflows.
 
 Evidence Engine owns the public mechanics for source inventory, document
