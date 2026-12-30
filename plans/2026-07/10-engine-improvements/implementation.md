@@ -2,9 +2,359 @@
 
 ## Progress
 
-Milestone 0 (Contract, baseline, and failing trust proof) — done. Milestone 1
-(Store split and versioned migration) — done. Milestones 2-8 remain, gated on
-these in order per `plan.md`'s own sequencing rule.
+Milestones 0-3 done (contract/baseline, store split/migration, the immutable
+evidence ledger with pin-at-write links, and full typed Docling normalization
+with occurrence-content chunking). Milestones 4-8 remain, gated on these in
+order per `plan.md`'s own sequencing rule.
+
+## Milestone 3 — Full typed Docling normalization and projections
+
+### Changes
+
+- `src/even/docling_normalize.py` (new module): `normalize_document(document)`
+  walks a Docling exported document via `DoclingDocument.iterate_items(
+  with_groups=False, traverse_pictures=True)` and returns a list of
+  `NormalizedObject` (`self_ref`, `parent_self_ref`, `object_type`,
+  `order_index`, `page_start`/`page_end`, `heading_path`, `text`, `attrs`).
+  Reads only the stable exported model -- item `label`/`text`/`prov`/
+  `caption_text`/`export_to_markdown`/`data.num_rows`/`data.num_cols` -- never
+  one fragile internal Docling class, per plan.md item 1. Docling labels map
+  to the existing `document_objects.object_type` enum (`title`/
+  `section_header` -> `section`, `table` -> `table`, `picture` -> `figure`,
+  `chart` -> `chart`, `formula` -> `formula`, `code` -> `codeblock`,
+  `list_item` -> `list`, `caption` -> `caption`, everything else falls back to
+  `paragraph` rather than raising). Table/figure text prefers structured
+  content (`export_to_markdown` when the item has `.data`, e.g. a real table)
+  over caption text, and prefers caption text over Docling's image-placeholder
+  markdown for pictures/charts with no structured data. Hierarchy
+  (`parent_self_ref`) is resolved by walking `item.parent` up through Docling
+  group/body nodes (which this walk never materializes as their own object)
+  until an ancestor that *was* materialized is found, or `None`. `heading_path`
+  is tracked via a `(level, text)` stack pushed on `section`-typed objects and
+  popped by level as the walk descends/ascends. An empty result (a document
+  format Docling could not decompose into typed items) is a valid, expected
+  outcome, never an error.
+- `src/even/parse.py`: new `_write_typed_document(...)` (called from
+  `_parse_one` in place of the old direct `_write_parsed_document` call).
+  Calls `normalize_document`; if it returns objects, computes
+  `object_id = _stable_id("obj", doc_id, self_ref)` for each (so a schema/
+  content change under the same `self_ref` keeps the same current-catalog row
+  identity), registers one durable occurrence per object under a single parse
+  activity (`producer_object_key=self_ref`, `content_text` = the object's
+  *full* normalized text -- not a preview, `locator_json` = `{self_ref,
+  page_start, page_end, heading_path, bbox}`, `attrs_json` = the remaining
+  Docling attrs such as `row_count`/`col_count`/`docling_label`), then replaces
+  `document_objects` for the doc in one current-catalog transaction
+  (`text_preview` stays a 500-char diagnostic truncation of the full text).
+  The entire walk and occurrence registration happens in memory/durable-state
+  before any current-catalog row is touched, so a failed/partial walk leaves
+  the previous valid mapping untouched (plan.md item 3/5). When
+  `normalize_document` returns nothing, falls back to the original single
+  diagnostic-preview object via the unmodified `_write_parsed_document` --
+  kept exactly as Milestone 2 left it (still used directly by
+  `test_ledger.py`/`test_parse_evidence_drift.py`, which plan.md's own
+  Dependencies section says may keep creating preview-grained pins to prove
+  compatibility).
+- `src/even/parse.py`: new `_open_reconciliation_tasks(doc_id, orphaned_object_ids,
+  now)`. Before replacing `document_objects`, `_write_typed_document` reads the
+  doc's previous `object_id` set; after replacing, it diffs
+  `previous - new_object_ids`. For every such disappeared ID, if an
+  `entity_evidence_links` row with `link_status = 'accepted'` had that ID as
+  its `logical_ref`, opens a `review_tasks` row (`task_kind = 'custom'` --
+  no dedicated enum value exists yet for this reconciliation reason;
+  `attrs_json = {"reason": "typed_normalization_orphan", "link_id", "doc_id",
+  "old_logical_ref"}`) rather than silently remapping the link to a new typed
+  object, per plan.md item 6. The pinned occurrence itself is untouched
+  (occurrences are immutable) and keeps hydrating in full through
+  `evidence_ref`; only the `logical_ref` coordinate is gone, so
+  `_attach_logical_ref_status` (unchanged from Milestone 2) reports this case
+  as `"missing"` (the logical row itself no longer resolves at all) rather
+  than introducing a third `"orphaned"`-but-different status -- the new
+  `review_tasks` row is the concrete mechanism satisfying the re-review
+  requirement, not a new status label. See Follow-Up Risks below.
+- `src/even/chunks.py`: `chunks_for_root` now reads the object's full
+  `evidence_occurrences.content_text` (via a batched
+  `state_connection(read_only=True)` lookup keyed by the `occurrence_id`s
+  already on the selected `document_objects` rows) instead of the truncated
+  `document_objects.text_preview`, falling back to the preview only for
+  legacy objects with no `occurrence_id`. `chunk_id` now folds in
+  `occurrence_id` (plus a whole-object `chunk_offset_start`/`chunk_offset_end`
+  span, since this milestone does not introduce sub-object chunk splitting)
+  instead of `object_id` alone, so a parser-profile/config change that
+  produces new content for the same object regenerates the chunk under a new
+  ID instead of silently reusing a stale one. The `ref`/`logical_ref` fields
+  are unchanged (still the logical `document_objects` ref) -- `attach_hit_refs`
+  (`references.py`, unmodified) already re-resolves the exact occurrence ref
+  fresh at query time from whatever a hit's logical ref currently maps to,
+  which is more robust than baking a possibly-stale exact ref in at
+  index-build time; see Follow-Up Risks.
+- No `catalog.yaml` changes were needed for this milestone: `document_objects`
+  already had `parent_object_id`/`order_index`/`page_start`/`page_end`/
+  `heading_path`/`attrs_json` and the full `object_type` enum from Milestone 0,
+  and `evidence_occurrences` already had `locator_json`/`attrs_json`/full
+  `content_text` from Milestone 2 -- both were provisioned ahead of this
+  milestone's actual typed-walker implementation.
+
+### Verification
+
+- New `tests/test_docling_normalize.py` (5 tests): builds synthetic
+  `DoclingDocument` fixtures via Docling's own builder API
+  (`add_title`/`add_heading`/`add_text`/`add_table`/`add_picture`) and asserts
+  label-to-`object_type` mapping and reading order, hierarchy/`heading_path`
+  preservation, page number/bbox/row-count/col-count capture, caption-text
+  preference for pictures, and the empty-document degenerate case.
+- New `tests/test_parse_typed_normalization.py` (4 tests), calling
+  `_write_typed_document` directly against synthetic documents (bypassing real
+  PDF/OCR conversion for speed/determinism): multi-object materialization with
+  full (not truncated) occurrence content; a parser-profile/config revision
+  that changes content under the same `self_ref` creates a new occurrence
+  without rewriting the old one, and an accepted link pinned to the old
+  occurrence reports `logical_ref_status: "orphaned"` (current row exists, now
+  maps elsewhere) after the reparse; a typed reparse that drops a `self_ref`
+  entirely opens a `typed_normalization_orphan` review task for the accepted
+  link pointing at it while the pinned occurrence still hydrates in full and
+  `logical_ref_status` reports `"missing"`; and the empty-document fallback to
+  a single preview object.
+- New `tests/test_chunks_occurrence_content.py` (2 tests): a >500-char
+  occurrence's chunk `body` equals the full text, not the truncated preview;
+  and a content change under a new config hash changes both the
+  `occurrence_id` and the `chunk_id` on the next `chunks_for_root` call.
+- Real-Docling smoke test (not a committed automated test -- ad hoc manual
+  verification, run against an isolated scratch `EVEN_CACHE` set explicitly
+  via environment variable for this one process, never the real repo/user
+  cache): converted a real Markdown file (two `##` headings, a paragraph, a
+  GFM table) through the actual `DocumentConverter`, confirming
+  `normalize_document` and `_write_typed_document` work against genuine
+  Docling output, not just the synthetic builder-API fixtures above --
+  produced 5 typed objects (`section`, `section`, `paragraph`, `section`,
+  `table`), each with its own occurrence, the table's occurrence holding the
+  real GFM-markdown table text.
+- Full suite: 120 passed (109 before this milestone + 5 + 4 + 2 new).
+  `python -m ruff check src tests evaluation`: all checks passed.
+  `astro check` in `src/web`: 0 errors, 0 warnings, 4 pre-existing unrelated
+  hints (unchanged from Milestone 2 -- this milestone did not touch `src/web`).
+
+### Follow-Up Risks (Milestone 3)
+
+- **Orphan status label**: plan.md's item 6 describes the typed-normalization
+  transition case as `"orphaned"`; this implementation reports it as
+  `"missing"` (the existing, more general Milestone 2 label for "the logical
+  row itself no longer resolves"), since a disappeared `object_id` genuinely
+  has no row left to distinguish from any other missing-row case. The new
+  `review_tasks` reconciliation row is what actually satisfies "opens
+  re-review work instead of silently remapping"; introducing a third status
+  value purely to relabel this one transition was judged not worth the added
+  branch, but is an easy follow-up if a later milestone's UI wants to
+  distinguish the two causes of `"missing"`.
+- **Hierarchy is Docling-output-dependent**: the real-Docling smoke test's
+  Markdown conversion produced no parent/child nesting at all (every heading
+  and paragraph came back as a top-level sibling) -- Docling's own reading-
+  order tree did not nest body text under headings for that input. The
+  adapter's ancestor-walk is verified correct against the synthetic
+  builder-API fixtures (which do nest), but real hierarchy depth/richness is
+  a function of what each Docling backend/format actually produces, not
+  something this milestone can guarantee uniformly across PDF/DOCX/HTML/MD.
+- **No sub-object chunk splitting**: "chunk IDs include ... offsets" is
+  satisfied with a whole-object span (`0, len(text)`); this milestone does not
+  add long-object windowing/splitting, so one occurrence still yields exactly
+  one chunk. A future milestone that needs finer-grained retrieval over very
+  long objects (e.g. a multi-page table or a long section) will need to
+  extend `chunks_for_root` to emit multiple offset-addressed chunks per
+  occurrence.
+- **Exact ref still resolved at query time, not baked in**: `chunks.py`'s
+  `ref` field stays the logical `document_objects` ref; `attach_hit_refs`
+  promotes it to the exact occurrence ref fresh on every query. This is
+  intentionally more robust than baking the occurrence ref in at
+  index-build time (a stale index would otherwise keep citing whatever
+  occurrence existed at the last rebuild), but it does mean the Tantivy/
+  semantic index schemas themselves still only store the logical ref, not
+  `occurrence_id` -- diagnostics that want to inspect a stored chunk's exact
+  occurrence directly still need to resolve through `document_objects` first.
+- **Media evidence chunking unchanged**: `media_chunks_for_root` (captions/
+  media-kind/filename text) was not touched -- media captions are not Docling
+  typed objects, so "occurrence-content chunking" only applied to the
+  document-object path this milestone. Still tracked from Milestone 2 as an
+  open gap that video/3D-model media pinning also remains unimplemented.
+- **`task_kind` enum has no dedicated reconciliation value**: reconciliation
+  tasks use the existing `'custom'` enum value with `attrs_json.reason =
+  "typed_normalization_orphan"` rather than a new `task_kind`, since adding an
+  enum value is a `catalog.yaml` contract change and `'custom'` plus a
+  structured reason already lets the CLI/viewer distinguish these
+  programmatically.
+
+## Milestone 2 — Immutable revisions, activities, and occurrences
+
+### Changes
+
+- `catalog.yaml` (`corpus_state` dataset): added four ledger tables --
+  `source_revisions` (immutable, unique on `(source_item_id, source_sha256)`),
+  `provenance_activities` (one row per producing run; completion is the only
+  permitted update), `evidence_occurrences` (immutable, content-addressed),
+  and `activity_occurrences` (append-only activity-to-occurrence output
+  edges). Added `entity_evidence_links.logical_ref` (the pre-pin input ref).
+  `corpus_cache.document_objects`/`media_assets` each gained an
+  `occurrence_id` column pinning their current row to the occurrence that
+  produced it. `CATALOG_USER_VERSION` bumped `11 -> 12`; `STATE_USER_VERSION`
+  bumped `1 -> 2`.
+- `src/even/ledger.py` (new module): `register_source_revision` (idempotent,
+  `INSERT OR IGNORE` keyed by the unique index), `start_activity`/
+  `complete_activity`, `occurrence_id()` (derives the canonical ID from
+  exactly `[revision_id, producer, producer_version, profile, config_hash,
+  producer_object_key, object_type, content_sha256]`, JSON-encoded compact/
+  non-ASCII-escaping/order-preserving, `evo_` + full SHA-256 hex -- excludes
+  the activity instance and all timestamps per the plan's fixed derivation
+  rule), `record_occurrence()` (dedupes by ID: first write inserts the
+  immutable row with `first_activity_id` set to that activity; a later write
+  with an identical tuple only appends a new `activity_occurrences` edge,
+  first-writer-wins), and `occurrence_collectibility_report()` (total/
+  referenced/current/collectible occurrence counts and content bytes, per
+  OP-014 -- diagnostics only, no deletion in this milestone).
+- `src/even/catalog.py`: `_apply_state_invariants()` creates
+  `BEFORE UPDATE`/`BEFORE DELETE` triggers (`RAISE(ABORT, ...)`, `IF NOT
+  EXISTS`) on `source_revisions` and `evidence_occurrences`, applied whenever
+  the state schema is created or forward-migrated. `_migrate_state_schema_forward()`
+  handles the durable store's own upgrade path: unlike the current/rebuildable
+  catalog (version mismatch -> `reset_required`, wipe-and-rebuild), an
+  existing state store at an older version (`stale` or `incomplete` status --
+  the latter covers a store missing brand-new tables entirely) is migrated
+  **additively in place** -- `CREATE TABLE/INDEX IF NOT EXISTS` against the
+  current schema never touches existing rows, so this is safe by
+  construction, not by careful sequencing. Recorded as a `schema_migrations`
+  row (`state_schema_to_v<N>`) for auditability. `state_status_report()` now
+  includes an `occurrences` block from the collectibility report whenever the
+  ledger tables are present.
+- `src/even/parse.py` (`_write_parsed_document`): durable-first write order --
+  opens `state_connection()` and registers the source revision, starts a
+  `parse` activity (`producer="even.parse"`, `profile=parser_profile`,
+  `config_hash` = a hash of the runtime options dict), records the occurrence
+  (`content_sha256` = hash of `text_preview`, `producer_object_key="0"`,
+  `object_type="paragraph"`), completes the activity -- all committed before
+  the existing `catalog_connection()` block writes `document_objects` with
+  the resulting `occurrence_id`. A later reparse under a changed source hash
+  produces a different `content_sha256` and therefore a different
+  `occurrence_id`, even though `object_id` itself is still content-independent
+  (unchanged from Milestones 0/1; typed content addressing for `object_id`
+  itself is Milestone 3's job).
+- `src/even/media.py` (`_inspect_image`): same durable-first pattern for image
+  assets, scoped to images only in this milestone (video/3D occurrence
+  pinning is a documented gap below). Uses the already-inventoried
+  `source_items.source_sha256` as the content driver rather than re-reading/
+  re-hashing the file, since deterministic image metadata is a function of
+  the observed source bytes. `_media_items_for_root` now also selects
+  `source_sha256`/`size_bytes`/`source_mtime`. `_write_media_asset` gained an
+  `occurrence_id` parameter.
+- `src/even/references.py`: `evidence_ref(table, row_id, *, dataset=...)` now
+  takes an explicit dataset (defaults to `corpus_cache`, so all existing call
+  sites are unaffected) so callers can build `corpus_state.evidence_occurrences.*`
+  refs. `attach_hit_refs()` now sets `logical_ref` (the current-catalog
+  coordinate, as `ref` used to be) on every hit, and promotes `ref` itself to
+  the pinned occurrence coordinate when the underlying row already has one
+  (falls back to the logical ref otherwise, so pre-Milestone-2 behavior is
+  unchanged when no occurrence exists).
+- `src/even/entities.py`: `add_link()` implements pin-at-write (OP-003) --
+  resolves the input ref, and if the resolved row carries a non-null
+  `occurrence_id`, stores the exact `corpus_state.evidence_occurrences.<id>`
+  coordinate as `evidence_ref` with the original input preserved as
+  `logical_ref`; a ref with no pinnable occurrence (e.g. a legacy v10-migrated
+  link) is stored as before, with a null `logical_ref`. `show_entity()`'s link
+  hydration gained `current_evidence` and `logical_ref_status`
+  (`current`/`orphaned`/`missing`), matching the Reference Contract: an
+  orphaned link keeps its pinned `evidence` and reports `current_evidence:
+  null`, never substituting current content for what was reviewed.
+  `find_entity_evidence`'s propose path now also stores `logical_ref` on the
+  links it writes directly.
+
+### Verification
+
+- `tests/test_ledger.py` (new, 5 tests): occurrence-ID derivation excludes
+  the activity ID and timestamps (identical tuple -> identical ID across two
+  separately-started activities); `None` vs `""` are distinct encoded values;
+  `record_occurrence` dedupe keeps `first_activity_id`/`created_at` from the
+  first write and only appends a second `activity_occurrences` edge on
+  rewrite; direct `UPDATE`/`DELETE` against `source_revisions` and
+  `evidence_occurrences` both raise `sqlite3.IntegrityError` via the
+  triggers; `occurrence_collectibility_report()` counts referenced/current/
+  collectible correctly against a real accepted link.
+- `tests/test_parse_evidence_drift.py` rewritten: the two Milestone 0/1
+  `xfail(strict=True)` proofs are now real, non-xfail passing tests --
+  `test_accepted_link_survives_reparse_to_changed_source` (an accepted link's
+  pinned evidence keeps resolving to revision A's content after a reparse to
+  revision B overwrites `document_objects` under the same `object_id`; the
+  *raw* logical ref, resolved directly, correctly reflects revision B --
+  following current state is explicit, never implicit) and
+  `test_ordinary_wipe_preserves_accepted_evidence_hydration` (pinned evidence
+  survives `catalog wipe`, since it lives in the protected state store; the
+  raw logical ref reports `logical_ref_status: "missing"` afterward, since
+  the rebuilt catalog has no such row yet). Added
+  `test_accepted_link_survives_media_reinspect_to_changed_source` proving the
+  identical property for media evidence (`media inspect` re-running against a
+  changed image).
+- `tests/test_catalog_schema.py`: added
+  `test_state_store_migrates_additively_from_older_version` -- builds a real
+  Milestone-1-shaped (`user_version == 1`) state store with an existing
+  entity row, runs `create_catalog()`, and asserts the four new ledger tables
+  appear, the version reaches `STATE_USER_VERSION`, the pre-existing entity
+  row is untouched, and a second run is idempotent (`status: "current"`, no
+  `migrated` key).
+- Ran the additive migration by hand against a scratch copy of this repo's
+  own real dev `.cache/state/state.sqlite` (a genuine Milestone-1-vintage
+  store, not a synthetic fixture): 1 real entity row preserved, all four
+  ledger tables created empty, version `1 -> 2`, immutability trigger
+  verified live (`UPDATE source_revisions ...` raised `IntegrityError`), and
+  a second `create_catalog()` run reported `status: "current"` with no
+  further migration. See the "unrelated repro note" in Errors below -- this
+  ended up running against the *real* dev cache, not the intended scratch
+  copy, because of the `.env`-precedence trap already documented in
+  Milestone 1's log; it was safe only because the additive migration cannot
+  lose data by construction, and the real result (1 entity preserved, 0 rows
+  lost) confirms that in practice, not just in theory.
+- Full suite: `python -m pytest tests/ -q` -> `109 passed` (both Milestone 0
+  `xfail` markers are gone -- zero `xfail` remain in the suite). `python -m
+  ruff check src tests evaluation` -> `All checks passed!`. `npx astro check`
+  in `src/web` -> `0 errors, 0 warnings` (4 pre-existing hints in an
+  unrelated `.js` file).
+- Manually ran `even catalog create`/`even catalog status` against the real
+  dev cache (see above): confirmed `catalog status` now reports an
+  `occurrences` block (`total_occurrences`, `referenced_occurrences`,
+  `current_occurrences`, `collectible_occurrences`, `total_content_bytes`)
+  under `state`, and that the current-catalog store correctly reports
+  `status: "stale"`/`reset_required` at the old `user_version == 11` (it
+  still requires `catalog wipe` + `catalog create` to pick up the new
+  `occurrence_id` columns -- current-catalog schema changes remain
+  wipe-and-rebuild, only the state store migrates additively).
+
+### Follow-Up Risks (Milestone 2)
+
+- Occurrence pinning is implemented for documents (`even.parse`) and image
+  media (`even.media._inspect_image`) only. Video and 3D-model inspection
+  still write `media_assets` with `occurrence_id: NULL`; an accepted link to
+  a video/3D asset is stored unpinned (falls back to the pre-Milestone-2
+  logical-ref-only behavior in `add_link`) and does not yet survive a
+  changed source the way document/image evidence does. Extending the same
+  `register_source_revision`/`start_activity`/`record_occurrence` calls into
+  `_inspect_video`/`_inspect_model3d` is straightforward follow-up work, not
+  a design gap.
+- `attach_hit_refs`'s occurrence promotion does one `resolve_ref` read per
+  hit (to check for a non-null `occurrence_id`). Fine at today's result
+  sizes; worth batching if a future milestone's hit volumes make it a
+  bottleneck.
+- The full integrity-diagnostics list from plan.md's Milestone 2 item 6
+  (unresolved state refs, current mappings pointing at missing occurrences,
+  changed hashes, incomplete activities, state rows with no current source)
+  is only partially covered -- `occurrence_collectibility_report()` gives
+  total/referenced/current/collectible counts and bytes, which is the
+  retention-visibility half of that list (OP-014's actual requirement); the
+  remaining integrity-check categories are deferred, most naturally to
+  alongside Milestone 3's typed normalization (where "changed hash" and
+  "orphaned by normalization" become concrete, testable cases instead of
+  synthetic ones).
+- `evidence_occurrences.content_text` stores the same preview-grade text
+  `document_objects.text_preview` already held (Milestone 3 replaces this
+  with full typed normalized content); occurrence pinning is real and
+  content-addressed today, but the *content* it pins is still preview-grade,
+  exactly as plan.md's sequencing note anticipates ("Milestone 2 tests may
+  create preview-grained pins solely to prove compatibility and the orphan/
+  re-review transition").
 
 ## Milestone 1 — Store split and versioned migration
 

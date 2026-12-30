@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from even.db import catalog_connection
+from even.db import catalog_connection, state_connection
 from even.references import evidence_ref
 
 
@@ -17,6 +17,7 @@ def chunks_for_root(
     sql = """
         SELECT o.object_id, o.doc_id, o.object_type, o.order_index, o.page_start,
                o.page_end, o.heading_path, o.text_preview, o.attrs_json,
+               o.occurrence_id,
                d.title, d.parser_profile, d.source_sha256,
                si.source_item_id, si.relative_path, sr.root_label
         FROM "document_objects" o
@@ -32,12 +33,24 @@ def chunks_for_root(
     with catalog_connection() as conn:
         rows = conn.execute(sql, (root_id,)).fetchall()
 
+    occurrence_ids = {row["occurrence_id"] for row in rows if row["occurrence_id"]}
+    content_by_occurrence = _occurrence_content_text(occurrence_ids)
+
     chunks: list[dict[str, Any]] = []
     for row in rows:
         object_id = row["object_id"]
         doc_id = row["doc_id"]
+        occurrence_id = row["occurrence_id"]
         object_type = row["object_type"] or "paragraph"
-        text = " ".join(str(row["text_preview"] or "").split())
+        # Occurrence-content chunking (Milestone 3): index the occurrence's
+        # full normalized text, not the diagnostic-only 500-char preview.
+        # Falls back to the preview for legacy objects with no occurrence.
+        full_text = (
+            content_by_occurrence.get(occurrence_id) if occurrence_id else None
+        )
+        text = " ".join(
+            str(full_text if full_text is not None else row["text_preview"] or "").split()
+        )
         if not text:
             continue
         title = row["title"] or Path(row["relative_path"]).stem
@@ -50,7 +63,23 @@ def chunks_for_root(
             "source_sha256": row["source_sha256"],
             "object_order_index": row["order_index"],
         }
-        chunk_id = stable_id("chunk", scope_id, doc_id, object_id, chunk_profile)
+        offset_start, offset_end = 0, len(text)
+        # Folding occurrence_id into the chunk ID (rather than object_id
+        # alone) means a parser-profile change that yields new content for
+        # the same object regenerates the chunk instead of silently reusing
+        # a stale one under the same ID.
+        chunk_id = (
+            stable_id(
+                "chunk",
+                scope_id,
+                occurrence_id,
+                chunk_profile,
+                str(offset_start),
+                str(offset_end),
+            )
+            if occurrence_id
+            else stable_id("chunk", scope_id, doc_id, object_id, chunk_profile)
+        )
         chunks.append(
             {
                 "chunk_id": chunk_id,
@@ -58,6 +87,9 @@ def chunks_for_root(
                 "object_id": object_id,
                 "asset_id": "",
                 "ref": evidence_ref("document_objects", object_id),
+                "occurrence_id": occurrence_id,
+                "chunk_offset_start": offset_start,
+                "chunk_offset_end": offset_end,
                 "scope_id": scope_id,
                 "chunk_profile": chunk_profile,
                 "content_type": content_type(object_type),
@@ -71,6 +103,21 @@ def chunks_for_root(
             }
         )
     return chunks
+
+
+def _occurrence_content_text(occurrence_ids: set[str]) -> dict[str, str]:
+    if not occurrence_ids:
+        return {}
+    placeholders = ", ".join("?" for _ in occurrence_ids)
+    with state_connection(read_only=True) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT occurrence_id, content_text FROM "evidence_occurrences"
+            WHERE occurrence_id IN ({placeholders})
+            """,
+            tuple(occurrence_ids),
+        ).fetchall()
+    return {row["occurrence_id"]: row["content_text"] for row in rows}
 
 
 def media_chunks_for_root(

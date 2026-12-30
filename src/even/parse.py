@@ -11,11 +11,20 @@ import io
 import json
 from pathlib import Path
 from typing import Any, Callable
+import uuid
 
 from even.blobs import store_artifact_blob
 from even.config import load_parser_config
-from even.db import catalog_connection
+from even.db import catalog_connection, state_connection
+from even.docling_normalize import normalize_document
 from even.inventory import ScanOptions, scan_folder_to_catalog
+from even.ledger import (
+    complete_activity,
+    record_occurrence,
+    register_source_revision,
+    start_activity,
+)
+from even.references import evidence_ref
 
 
 FAILURE_RESULT_LIMIT = 100
@@ -384,17 +393,20 @@ def _parse_one(
         payload = json.dumps(doc_json, ensure_ascii=False, sort_keys=True).encode(
             "utf-8"
         )
-        text_preview = _document_preview(document)
         title = _document_title(document, item)
-        object_count = _write_parsed_document(
+        object_count = _write_typed_document(
             source_item_id=source_item_id,
             doc_id=doc_id,
             source_sha256=source_sha256,
             parser_profile=parser_profile,
             title=title,
-            text_preview=text_preview,
+            document=document,
             payload=payload,
             now=now,
+            size_bytes=item.get("size_bytes"),
+            source_mtime=item.get("source_mtime"),
+            source_locator=item.get("relative_path"),
+            config_hash=_config_hash(runtime),
         )
     except Exception as exc:
         _mark_document_failed(
@@ -549,6 +561,297 @@ def _failure_payload(
     return payload
 
 
+def _write_typed_document(
+    *,
+    source_item_id: str,
+    doc_id: str,
+    source_sha256: str,
+    parser_profile: str,
+    title: str,
+    document: Any,
+    payload: bytes,
+    now: str,
+    size_bytes: int | None = None,
+    source_mtime: str | None = None,
+    source_locator: str | None = None,
+    config_hash: str | None = None,
+) -> int:
+    """Materialize Docling's typed hierarchy as immutable evidence occurrences.
+
+    Walks the exported document via `even.docling_normalize.normalize_document`
+    and registers one immutable occurrence per typed object before replacing
+    `document_objects` in a single current-catalog transaction, so a failed or
+    partial walk never leaves a valid current mapping half-overwritten (the
+    walk fully completes in memory before any row is deleted). Falls back to
+    the single diagnostic-preview object (`_write_parsed_document`) when
+    normalization yields nothing -- a real degenerate case (an empty or
+    wholly unsupported document), never a fabricated typed tree.
+    """
+
+    normalized = normalize_document(document)
+    if not normalized:
+        return _write_parsed_document(
+            source_item_id=source_item_id,
+            doc_id=doc_id,
+            source_sha256=source_sha256,
+            parser_profile=parser_profile,
+            title=title,
+            text_preview=_document_preview(document),
+            payload=payload,
+            now=now,
+            size_bytes=size_bytes,
+            source_mtime=source_mtime,
+            source_locator=source_locator,
+            config_hash=config_hash,
+        )
+
+    object_ids = {
+        obj.self_ref: _stable_id("obj", doc_id, obj.self_ref) for obj in normalized
+    }
+
+    # Durable-first: register every typed occurrence under one parse activity
+    # before writing the idempotent current-catalog mapping below, per the
+    # dual-store write contract. Accepted links pin these exact occurrences,
+    # so they keep resolving to this content after a later reparse replaces
+    # `document_objects` with a new typed tree.
+    rows: list[dict[str, Any]] = []
+    with state_connection() as state_conn:
+        state_conn.execute("PRAGMA foreign_keys = ON")
+        revision_id = register_source_revision(
+            state_conn,
+            source_item_id=source_item_id,
+            source_sha256=source_sha256,
+            size_bytes=size_bytes,
+            source_mtime=source_mtime,
+            source_locator=source_locator,
+            now=now,
+        )
+        activity_id = start_activity(
+            state_conn,
+            activity_kind="parse",
+            producer="even.parse",
+            producer_version="docling",
+            profile=parser_profile,
+            config_hash=config_hash,
+            now=now,
+        )
+        for obj in normalized:
+            object_id = object_ids[obj.self_ref]
+            content_sha256 = hashlib.sha256(obj.text.encode("utf-8")).hexdigest()
+            locator_json = json.dumps(
+                {
+                    "self_ref": obj.self_ref,
+                    "page_start": obj.page_start,
+                    "page_end": obj.page_end,
+                    "heading_path": list(obj.heading_path),
+                    "bbox": obj.attrs.get("bbox"),
+                },
+                sort_keys=True,
+            )
+            attrs_json = json.dumps(
+                {key: value for key, value in obj.attrs.items() if key != "bbox"},
+                sort_keys=True,
+            )
+            occurrence = record_occurrence(
+                state_conn,
+                activity_id=activity_id,
+                revision_id=revision_id,
+                evidence_kind="document_object",
+                logical_id=object_id,
+                producer="even.parse",
+                producer_version="docling",
+                profile=parser_profile,
+                config_hash=config_hash,
+                producer_object_key=obj.self_ref,
+                object_type=obj.object_type,
+                content_text=obj.text,
+                content_sha256=content_sha256,
+                locator_json=locator_json,
+                attrs_json=attrs_json,
+                now=now,
+            )
+            rows.append(
+                {
+                    "object_id": object_id,
+                    "parent_object_id": (
+                        object_ids.get(obj.parent_self_ref)
+                        if obj.parent_self_ref
+                        else None
+                    ),
+                    "object_type": obj.object_type,
+                    "order_index": obj.order_index,
+                    "page_start": obj.page_start,
+                    "page_end": obj.page_end,
+                    "heading_path": json.dumps(list(obj.heading_path)),
+                    "text_preview": obj.text[:500],
+                    "attrs_json": attrs_json,
+                    "occurrence_id": occurrence["occurrence_id"],
+                }
+            )
+        complete_activity(state_conn, activity_id, status="completed", now=now)
+
+    with catalog_connection() as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        blob = store_artifact_blob(conn, payload=payload, now=now)
+        conn.execute(
+            """
+            INSERT INTO "documents"
+            (doc_id, source_item_id, source_sha256, parser_profile, parse_status,
+             parsed_at, title, language, object_count, valuable_item_count)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(doc_id) DO UPDATE SET
+                source_item_id = excluded.source_item_id,
+                source_sha256 = excluded.source_sha256,
+                parser_profile = excluded.parser_profile,
+                parse_status = excluded.parse_status,
+                parsed_at = excluded.parsed_at,
+                title = excluded.title,
+                language = excluded.language,
+                object_count = excluded.object_count,
+                valuable_item_count = excluded.valuable_item_count
+            """,
+            (
+                doc_id,
+                source_item_id,
+                source_sha256,
+                parser_profile,
+                "parsed",
+                now,
+                title,
+                None,
+                len(rows),
+                0,
+            ),
+        )
+        conn.execute(
+            """
+            INSERT INTO "docling_artifacts"
+            (artifact_id, doc_id, artifact_kind, artifact_uri, blob_id,
+             content_sha256, storage_mode, artifact_status)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(artifact_id) DO UPDATE SET
+                doc_id = excluded.doc_id,
+                artifact_kind = excluded.artifact_kind,
+                artifact_uri = excluded.artifact_uri,
+                blob_id = excluded.blob_id,
+                content_sha256 = excluded.content_sha256,
+                storage_mode = excluded.storage_mode,
+                artifact_status = excluded.artifact_status
+            """,
+            (
+                _stable_id("artifact", doc_id, "docling_json"),
+                doc_id,
+                "docling_json",
+                blob["relative_uri"].as_posix()
+                if isinstance(blob["relative_uri"], Path)
+                else blob["relative_uri"],
+                blob["blob_id"],
+                blob["sha256"],
+                blob["storage_mode"],
+                "current",
+            ),
+        )
+        previous_object_ids = {
+            row["object_id"]
+            for row in conn.execute(
+                'SELECT object_id FROM "document_objects" WHERE doc_id = ?',
+                (doc_id,),
+            ).fetchall()
+        }
+        conn.execute('DELETE FROM "document_objects" WHERE doc_id = ?', (doc_id,))
+        conn.executemany(
+            """
+            INSERT INTO "document_objects"
+            (object_id, doc_id, parent_object_id, object_type, order_index,
+             page_start, page_end, heading_path, text_preview, attrs_json,
+             occurrence_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            [
+                (
+                    row["object_id"],
+                    doc_id,
+                    row["parent_object_id"],
+                    row["object_type"],
+                    row["order_index"],
+                    row["page_start"],
+                    row["page_end"],
+                    row["heading_path"],
+                    row["text_preview"],
+                    row["attrs_json"],
+                    row["occurrence_id"],
+                )
+                for row in rows
+            ],
+        )
+        conn.commit()
+
+    new_object_ids = {row["object_id"] for row in rows}
+    orphaned_object_ids = previous_object_ids - new_object_ids
+    if orphaned_object_ids:
+        _open_reconciliation_tasks(
+            doc_id=doc_id, orphaned_object_ids=orphaned_object_ids, now=now
+        )
+
+    return len(rows)
+
+
+def _open_reconciliation_tasks(
+    *, doc_id: str, orphaned_object_ids: set[str], now: str
+) -> None:
+    """Open a re-review task for every accepted link orphaned by typed reparse.
+
+    Typed normalization can replace a preview-grained (or previous-typed)
+    `document_objects` row with a different set of typed rows under new
+    object IDs. The pinned occurrence an accepted link resolved to is
+    untouched -- occurrences are immutable -- but its `logical_ref`
+    coordinate is now gone; per plan.md Milestone 3 item 6, that opens review
+    work rather than silently remapping to a new typed object.
+    """
+
+    orphaned_refs = {
+        evidence_ref("document_objects", object_id)
+        for object_id in orphaned_object_ids
+    }
+    with state_connection() as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        placeholders = ", ".join("?" for _ in orphaned_refs)
+        rows = conn.execute(
+            f"""
+            SELECT link_id, entity_id, evidence_ref, logical_ref
+            FROM "entity_evidence_links"
+            WHERE link_status = 'accepted' AND logical_ref IN ({placeholders})
+            """,
+            tuple(orphaned_refs),
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                """
+                INSERT INTO "review_tasks"
+                (task_id, task_kind, entity_id, evidence_ref, task_status,
+                 priority, producer, created_at, updated_at, attrs_json)
+                VALUES (?, 'custom', ?, ?, 'open', 0, ?, ?, ?, ?)
+                """,
+                (
+                    f"task_{uuid.uuid4().hex}",
+                    row["entity_id"],
+                    row["evidence_ref"],
+                    "even.parse:typed_normalization_reconcile",
+                    now,
+                    now,
+                    json.dumps(
+                        {
+                            "reason": "typed_normalization_orphan",
+                            "link_id": row["link_id"],
+                            "doc_id": doc_id,
+                            "old_logical_ref": row["logical_ref"],
+                        },
+                        sort_keys=True,
+                    ),
+                ),
+            )
+
+
 def _write_parsed_document(
     *,
     source_item_id: str,
@@ -559,9 +862,61 @@ def _write_parsed_document(
     text_preview: str,
     payload: bytes,
     now: str,
+    size_bytes: int | None = None,
+    source_mtime: str | None = None,
+    source_locator: str | None = None,
+    config_hash: str | None = None,
 ) -> int:
     artifact_id = _stable_id("artifact", doc_id, "docling_json")
     object_id = _stable_id("obj", doc_id, "paragraph", "0")
+
+    # Durable-first: register the revision/activity/occurrence in the state
+    # store before writing the idempotent current-catalog mapping below, per
+    # the dual-store write contract. An accepted entity link pins this exact
+    # occurrence, so it keeps resolving to this content even after a later
+    # reparse overwrites `document_objects` under the same `object_id`.
+    content_sha256 = hashlib.sha256(text_preview.encode("utf-8")).hexdigest()
+    with state_connection() as state_conn:
+        state_conn.execute("PRAGMA foreign_keys = ON")
+        revision_id = register_source_revision(
+            state_conn,
+            source_item_id=source_item_id,
+            source_sha256=source_sha256,
+            size_bytes=size_bytes,
+            source_mtime=source_mtime,
+            source_locator=source_locator,
+            now=now,
+        )
+        activity_id = start_activity(
+            state_conn,
+            activity_kind="parse",
+            producer="even.parse",
+            producer_version="docling",
+            profile=parser_profile,
+            config_hash=config_hash,
+            now=now,
+        )
+        occurrence = record_occurrence(
+            state_conn,
+            activity_id=activity_id,
+            revision_id=revision_id,
+            evidence_kind="document_object",
+            logical_id=object_id,
+            producer="even.parse",
+            producer_version="docling",
+            profile=parser_profile,
+            config_hash=config_hash,
+            producer_object_key="0",
+            object_type="paragraph",
+            content_text=text_preview,
+            content_sha256=content_sha256,
+            locator_json=None,
+            attrs_json=None,
+            now=now,
+        )
+        complete_activity(state_conn, activity_id, status="completed", now=now)
+    occurrence_id = occurrence["occurrence_id"]
+
     with catalog_connection() as conn:
         conn.execute("PRAGMA foreign_keys = ON")
         blob = store_artifact_blob(conn, payload=payload, now=now)
@@ -631,8 +986,9 @@ def _write_parsed_document(
             """
             INSERT INTO "document_objects"
             (object_id, doc_id, parent_object_id, object_type, order_index,
-             page_start, page_end, heading_path, text_preview, attrs_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             page_start, page_end, heading_path, text_preview, attrs_json,
+             occurrence_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 object_id,
@@ -645,6 +1001,7 @@ def _write_parsed_document(
                 None,
                 text_preview[:500],
                 json.dumps({"source": "docling_json_preview"}, sort_keys=True),
+                occurrence_id,
             ),
         )
         conn.commit()
@@ -919,6 +1276,12 @@ def _profile(config: dict[str, Any], name: str) -> dict[str, Any] | None:
         if profile.get("name") == name:
             return profile
     return None
+
+
+def _config_hash(runtime: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(runtime, sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()[:16]
 
 
 def _stable_id(prefix: str, *parts: str) -> str:

@@ -25,8 +25,14 @@ from typing import Any
 
 from even.blobs import store_artifact_blob
 from even.catalog import ensure_catalog
-from even.db import catalog_connection
+from even.db import catalog_connection, state_connection
 from even.inventory import ScanOptions, scan_folder_to_catalog
+from even.ledger import (
+    complete_activity,
+    record_occurrence,
+    register_source_revision,
+    start_activity,
+)
 from even.ollama import DEFAULT_MODEL, DEFAULT_URL, generate_from_image, ollama_available
 
 IMAGE_MEDIA_TYPES = {
@@ -137,8 +143,9 @@ def inspect_folder_to_catalog(path: Path, options: InspectOptions) -> dict[str, 
 
     image_module = _load_pillow()
 
-    with catalog_connection() as conn:
+    with catalog_connection() as conn, state_connection() as state_conn:
         conn.execute("PRAGMA foreign_keys = ON")
+        state_conn.execute("PRAGMA foreign_keys = ON")
         for item in items:
             media_class = item["media_class"]
             try:
@@ -146,7 +153,12 @@ def inspect_folder_to_catalog(path: Path, options: InspectOptions) -> dict[str, 
                     if image_module is None:
                         raise _BackendMissing("pillow_missing")
                     wrote_thumb = _inspect_image(
-                        conn, item, image_module, thumbnails=options.thumbnails, now=now
+                        conn,
+                        item,
+                        image_module,
+                        thumbnails=options.thumbnails,
+                        now=now,
+                        state_conn=state_conn,
                     )
                     counts["assets_written"] += 1
                     counts["thumbnails_written"] += 1 if wrote_thumb else 0
@@ -588,6 +600,7 @@ def _inspect_image(
     *,
     thumbnails: bool,
     now: str,
+    state_conn: sqlite3.Connection,
 ) -> bool:
     asset_id = _asset_id(item)
     source_path = Path(item["source_uri"])
@@ -600,7 +613,55 @@ def _inspect_image(
         if thumbnails:
             thumbnail_bytes, thumb_size = _thumbnail_png(image)
 
-    _write_media_asset(conn, asset_id, item, "image", now)
+    # Durable-first: pin an immutable occurrence for this asset's current
+    # metadata before writing the idempotent current-catalog mapping below,
+    # mirroring even.parse's dual-store write order. Deterministic metadata is
+    # a function of the observed source bytes, so the inventoried
+    # `source_sha256` (not a re-read/re-hash of the file) drives the
+    # occurrence's content identity.
+    occurrence_id = None
+    source_sha256 = item.get("source_sha256")
+    if source_sha256:
+        revision_id = register_source_revision(
+            state_conn,
+            source_item_id=item["source_item_id"],
+            source_sha256=source_sha256,
+            size_bytes=item.get("size_bytes"),
+            source_mtime=item.get("source_mtime"),
+            source_locator=item.get("relative_path"),
+            now=now,
+        )
+        activity_id = start_activity(
+            state_conn,
+            activity_kind="inspect",
+            producer="even.media",
+            producer_version="pillow",
+            profile="image_metadata",
+            config_hash=None,
+            now=now,
+        )
+        occurrence = record_occurrence(
+            state_conn,
+            activity_id=activity_id,
+            revision_id=revision_id,
+            evidence_kind="media_asset",
+            logical_id=asset_id,
+            producer="even.media",
+            producer_version="pillow",
+            profile="image_metadata",
+            config_hash=None,
+            producer_object_key="0",
+            object_type="image",
+            content_text=None,
+            content_sha256=source_sha256,
+            locator_json=None,
+            attrs_json=json.dumps(metadata["attrs"]) if metadata.get("attrs") else None,
+            now=now,
+        )
+        complete_activity(state_conn, activity_id, status="completed", now=now)
+        occurrence_id = occurrence["occurrence_id"]
+
+    _write_media_asset(conn, asset_id, item, "image", now, occurrence_id=occurrence_id)
     conn.execute('DELETE FROM "image_metadata" WHERE asset_id = ?', (asset_id,))
     conn.execute(
         """
@@ -967,19 +1028,21 @@ def _write_media_asset(
     now: str,
     *,
     status: str = "current",
+    occurrence_id: str | None = None,
 ) -> None:
     conn.execute(
         """
         INSERT INTO "media_assets"
         (asset_id, source_item_id, media_class, primary_artifact_id,
-         inspect_status, attrs_json, updated_at)
-        VALUES (?, ?, ?, NULL, ?, ?, ?)
+         inspect_status, attrs_json, updated_at, occurrence_id)
+        VALUES (?, ?, ?, NULL, ?, ?, ?, ?)
         ON CONFLICT(asset_id) DO UPDATE SET
             source_item_id = excluded.source_item_id,
             media_class = excluded.media_class,
             inspect_status = excluded.inspect_status,
             attrs_json = excluded.attrs_json,
-            updated_at = excluded.updated_at
+            updated_at = excluded.updated_at,
+            occurrence_id = excluded.occurrence_id
         """,
         (
             asset_id,
@@ -988,6 +1051,7 @@ def _write_media_asset(
             status,
             json.dumps({"media_type": item["media_type"]}),
             now,
+            occurrence_id,
         ),
     )
 
@@ -1022,7 +1086,8 @@ def _store_thumbnail(
 
 def _media_items_for_root(root_id: str, limit: int | None) -> list[dict[str, Any]]:
     sql = """
-        SELECT source_item_id, relative_path, source_uri, media_type
+        SELECT source_item_id, relative_path, source_uri, media_type,
+               source_sha256, size_bytes, source_mtime
         FROM "source_items"
         WHERE root_id = ?
           AND item_kind = 'file'
@@ -1047,6 +1112,9 @@ def _media_items_for_root(root_id: str, limit: int | None) -> list[dict[str, Any
                 "source_uri": row["source_uri"],
                 "media_type": row["media_type"],
                 "media_class": _media_class(media_type),
+                "source_sha256": row["source_sha256"],
+                "size_bytes": row["size_bytes"],
+                "source_mtime": row["source_mtime"],
             }
         )
     return items

@@ -20,7 +20,7 @@ import uuid
 
 from even.catalog import ensure_catalog
 from even.db import state_connection
-from even.references import attach_hit_refs, resolve_ref
+from even.references import attach_hit_refs, evidence_ref, resolve_ref
 
 ENTITY_KINDS = (
     "person",
@@ -240,6 +240,7 @@ def show_entity(entity_id: str) -> dict[str, Any]:
 
     for link in links:
         link["evidence"] = resolve_ref(link["evidence_ref"]) if link.get("evidence_ref") else None
+        _attach_logical_ref_status(link)
     for alias in aliases:
         alias["evidence"] = resolve_ref(alias["evidence_ref"]) if alias.get("evidence_ref") else None
 
@@ -303,8 +304,13 @@ def add_link(entity_id: str, ref: str, options: AddLinkOptions) -> dict[str, Any
     """Bind an entity to an evidence row by its ``corpus_cache.<table>.<row_id>`` ref.
 
     The ref must resolve to a current catalog row; this module never links to
-    a dangling reference. No evidence is copied -- only the ref string is
-    stored.
+    a dangling reference. Per the pin-at-write rule (OP-003), a ``ref`` that
+    resolves to a row carrying a pinned ``occurrence_id`` is stored as the
+    exact ``corpus_state.evidence_occurrences.<occurrence_id>`` coordinate --
+    the original input is kept alongside as ``logical_ref`` so the current
+    row can still be read explicitly later. A ref with no pinnable occurrence
+    (e.g. a row from before Milestone 2) is stored as-is, with no
+    ``logical_ref``. No evidence is copied -- only ref strings are stored.
     """
 
     if options.role not in LINK_ROLES:
@@ -319,13 +325,22 @@ def add_link(entity_id: str, ref: str, options: AddLinkOptions) -> dict[str, Any
     if _fetch_entity(entity_id) is None:
         return {"status": "not_found", "error_kind": "entity_not_found", "entity_id": entity_id}
 
-    if resolve_ref(ref) is None:
+    resolved = resolve_ref(ref)
+    if resolved is None:
         return {
             "status": "failed",
             "error_kind": "evidence_ref_not_found",
             "evidence_ref": ref,
             "message": "The referenced evidence row could not be resolved.",
         }
+
+    pinned_occurrence_id = resolved.get("occurrence_id")
+    if pinned_occurrence_id:
+        evidence_ref_value = evidence_ref("evidence_occurrences", pinned_occurrence_id, dataset="corpus_state")
+        logical_ref_value = ref
+    else:
+        evidence_ref_value = ref
+        logical_ref_value = None
 
     now = _iso(_utc_now())
     link_id = _new_id("link")
@@ -334,14 +349,15 @@ def add_link(entity_id: str, ref: str, options: AddLinkOptions) -> dict[str, Any
         conn.execute(
             """
             INSERT INTO "entity_evidence_links"
-            (link_id, entity_id, evidence_ref, link_role, link_status,
-             confidence, producer, created_at, attrs_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+            (link_id, entity_id, evidence_ref, logical_ref, link_role,
+             link_status, confidence, producer, created_at, attrs_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
             """,
             (
                 link_id,
                 entity_id,
-                ref,
+                evidence_ref_value,
+                logical_ref_value,
                 options.role,
                 options.status,
                 options.confidence,
@@ -349,7 +365,12 @@ def add_link(entity_id: str, ref: str, options: AddLinkOptions) -> dict[str, Any
                 now,
             ),
         )
-    return {"status": "ok", "link_id": link_id}
+    return {
+        "status": "ok",
+        "link_id": link_id,
+        "evidence_ref": evidence_ref_value,
+        "logical_ref": logical_ref_value,
+    }
 
 
 def review_target(target_id: str, decision: str) -> dict[str, Any]:
@@ -452,11 +473,21 @@ def find_entity_evidence(
                 conn.execute(
                     """
                     INSERT INTO "entity_evidence_links"
-                    (link_id, entity_id, evidence_ref, link_role, link_status,
-                     confidence, producer, created_at, attrs_json)
-                    VALUES (?, ?, ?, ?, 'proposed', ?, ?, ?, ?)
+                    (link_id, entity_id, evidence_ref, logical_ref, link_role,
+                     link_status, confidence, producer, created_at, attrs_json)
+                    VALUES (?, ?, ?, ?, ?, 'proposed', ?, ?, ?, ?)
                     """,
-                    (link_id, entity_id, ref, options.role, hit.get("score"), "search:entity_find", now, attrs),
+                    (
+                        link_id,
+                        entity_id,
+                        ref,
+                        hit.get("logical_ref"),
+                        options.role,
+                        hit.get("score"),
+                        "search:entity_find",
+                        now,
+                        attrs,
+                    ),
                 )
                 task_id = _new_id("task")
                 conn.execute(
@@ -479,6 +510,36 @@ def find_entity_evidence(
     payload["query"] = query
     payload["proposed_links"] = proposed_links
     return payload
+
+
+def _attach_logical_ref_status(link: dict[str, Any]) -> None:
+    """Set ``current_evidence``/``logical_ref_status`` on a hydrated link dict.
+
+    Per the Reference Contract: ``current`` if the logical row still maps to
+    the same pinned occurrence, ``orphaned`` if the logical row exists but no
+    longer maps to it (a later reparse/reinspect overwrote it), or ``missing``
+    if the logical row itself is gone. Orphaned/missing links never fall back
+    to substituting current content -- the pinned ``evidence`` above is left
+    untouched either way.
+    """
+
+    logical_ref = link.get("logical_ref")
+    if not logical_ref:
+        link["current_evidence"] = None
+        link["logical_ref_status"] = None
+        return
+
+    current = resolve_ref(logical_ref)
+    pinned_occurrence_id = (link.get("evidence") or {}).get("occurrence_id")
+    if current is None:
+        link["current_evidence"] = None
+        link["logical_ref_status"] = "missing"
+    elif pinned_occurrence_id and current.get("occurrence_id") == pinned_occurrence_id:
+        link["current_evidence"] = current
+        link["logical_ref_status"] = "current"
+    else:
+        link["current_evidence"] = None
+        link["logical_ref_status"] = "orphaned"
 
 
 def _invalid(field_name: str, value: Any, allowed: tuple[str, ...]) -> dict[str, Any]:

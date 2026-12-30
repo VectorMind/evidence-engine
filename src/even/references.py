@@ -34,10 +34,15 @@ _DATASET_CONNECTIONS = {
 _REF_PATTERN = re.compile(r"([^.]+)\.([^.]+)\.([^.]+)")
 
 
-def evidence_ref(table: str, row_id: str) -> str:
-    """Return the ``corpus_cache.<table>.<row_id>`` reference for a catalog row."""
+def evidence_ref(table: str, row_id: str, *, dataset: str = DATASET) -> str:
+    """Return the ``<dataset>.<table>.<row_id>`` reference for a catalog row.
 
-    return f"{DATASET}.{table}.{row_id}"
+    Defaults to ``corpus_cache`` (current-catalog rows); pass
+    ``dataset="corpus_state"`` for durable rows such as
+    ``evidence_occurrences``.
+    """
+
+    return f"{dataset}.{table}.{row_id}"
 
 
 def parse_ref(ref: str) -> tuple[str, str, str] | None:
@@ -91,18 +96,34 @@ def _primary_key_column(table: Any) -> str | None:
 
 
 def attach_hit_refs(payload: dict[str, Any]) -> dict[str, Any]:
-    """Add a canonical ``ref`` to every hit in a search result payload.
+    """Add ``ref`` and ``logical_ref`` to every hit in a search result payload.
 
-    A search hit's evidence row is its normalized document object, so the
-    reference points at ``corpus_cache.document_objects.<object_id>``. Hits that
-    already carry a ``ref`` (for example media hits pointing at ``media_assets``)
-    keep it; hits with no object id and no ref get a null ref rather than a
-    fabricated one. Mutates and returns the payload.
+    ``logical_ref`` is always the current-catalog logical coordinate
+    (``corpus_cache.document_objects.<object_id>`` or
+    ``corpus_cache.media_assets.<asset_id>``). ``ref`` is promoted to the
+    pinned exact ``corpus_state.evidence_occurrences.<occurrence_id>``
+    coordinate when the logical row already has one (see Milestone 2's
+    occurrence ledger); otherwise it falls back to the logical ref, matching
+    pre-Milestone-2 behavior. Hits with neither an object id nor an asset id
+    get null refs rather than a fabricated one. Mutates and returns the
+    payload.
     """
 
     for hit in payload.get("hits", []):
-        if hit.get("ref"):
-            continue
-        object_id = hit.get("object_id")
-        hit["ref"] = evidence_ref("document_objects", object_id) if object_id else None
+        logical_ref = hit.get("ref")
+        if not logical_ref:
+            object_id = hit.get("object_id")
+            logical_ref = evidence_ref("document_objects", object_id) if object_id else None
+        hit["logical_ref"] = logical_ref
+        hit["ref"] = _promoted_ref(logical_ref) if logical_ref else None
     return payload
+
+
+def _promoted_ref(logical_ref: str) -> str:
+    """Return the pinned occurrence ref for ``logical_ref``, or ``logical_ref`` unchanged."""
+
+    row = resolve_ref(logical_ref)
+    occurrence_id = row.get("occurrence_id") if row else None
+    if not occurrence_id:
+        return logical_ref
+    return evidence_ref("evidence_occurrences", occurrence_id, dataset="corpus_state")

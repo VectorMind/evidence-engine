@@ -1,4 +1,4 @@
-spec_version: "0.10"
+spec_version: "0.12"
 name: corpus_cache_catalog
 status: draft
 description: >
@@ -182,6 +182,7 @@ datasets:
           - {name: heading_path, type: text, description: "JSON list or delimiter-joined heading path."}
           - {name: text_preview, type: text, description: "Short normalized preview for diagnostics."}
           - {name: attrs_json, type: json, description: "Object metadata such as bbox, confidence, language, row counts, or code language."}
+          - {name: occurrence_id, type: text, description: "Pinned immutable evidence occurrence generated for this current object.", ref: corpus_state.evidence_occurrences.occurrence_id}
         indexes:
           - name: pk_document_objects
             columns: [object_id]
@@ -327,6 +328,7 @@ datasets:
           - {name: inspect_status, type: enum, description: "Metadata extraction state.", values: [pending, current, failed, deferred]}
           - {name: attrs_json, type: json, description: "Additional generic asset metadata."}
           - {name: updated_at, type: timestamp, description: "UTC timestamp when this asset state last changed."}
+          - {name: occurrence_id, type: text, description: "Pinned immutable evidence occurrence generated for this current asset.", ref: corpus_state.evidence_occurrences.occurrence_id}
         indexes:
           - name: pk_media_assets
             columns: [asset_id]
@@ -561,7 +563,8 @@ datasets:
         columns:
           - {name: link_id, type: text, description: "Stable entity-evidence link ID."}
           - {name: entity_id, type: text, description: "Linked entity.", ref: corpus_state.entities.entity_id}
-          - {name: evidence_ref, type: text, description: "Catalog coordinate such as corpus_cache.document_objects.object_id."}
+          - {name: evidence_ref, type: text, description: "Pinned exact evidence coordinate, e.g. corpus_state.evidence_occurrences.occurrence_id when the input ref resolved to a pinnable current row, otherwise the input ref unchanged."}
+          - {name: logical_ref, type: text, description: "Original current-logical ref passed at link time (e.g. corpus_cache.document_objects.object_id), before pin-at-write resolved it. Null when the input ref had no pinnable occurrence."}
           - {name: link_role, type: enum, description: "How the evidence relates to the entity.", values: [mention, identifier, visual_match, location, source, support, contradiction, context, other]}
           - {name: link_status, type: enum, description: "Lifecycle state for this evidence link.", values: [proposed, accepted, rejected, deferred]}
           - {name: confidence, type: real, description: "Proposal or review confidence when available."}
@@ -666,3 +669,99 @@ datasets:
             columns: [entity_id]
           - name: idx_review_tasks_status_priority
             columns: [task_status, priority]
+
+      - name: source_revisions
+        description: >
+          Immutable observed revision of a logical source item's bytes. One
+          row per distinct (source_item_id, source_sha256) pair ever
+          observed; rows reject update/delete once inserted.
+        exposures: [sqlite]
+        columns:
+          - {name: revision_id, type: text, description: "Stable revision ID derived from source_item_id and source_sha256."}
+          - {name: source_item_id, type: text, description: "Logical current-catalog source item this revision was observed for."}
+          - {name: source_sha256, type: text, description: "SHA-256 of the observed source bytes."}
+          - {name: size_bytes, type: integer, description: "Observed source size in bytes, if known."}
+          - {name: source_mtime, type: timestamp, description: "Observed source modification timestamp, if known."}
+          - {name: source_locator, type: text, description: "Redaction-safe source locator (e.g. relative path) at observation time."}
+          - {name: first_observed_at, type: timestamp, description: "UTC timestamp when this revision was first observed."}
+        indexes:
+          - name: pk_source_revisions
+            columns: [revision_id]
+            unique: true
+          - name: idx_source_revisions_item_sha
+            columns: [source_item_id, source_sha256]
+            unique: true
+
+      - name: provenance_activities
+        description: >
+          One row per producing activity run (parse, inspect, describe,
+          index, summarize). Activity completion is the only permitted
+          lifecycle update; the occurrences an activity generates are never
+          rewritten.
+        exposures: [sqlite]
+        columns:
+          - {name: activity_id, type: text, description: "Stable activity ID."}
+          - {name: activity_kind, type: enum, description: "Producing activity kind.", values: [parse, inspect, describe, index, summarize]}
+          - {name: producer, type: text, description: "Producer implementation name."}
+          - {name: producer_version, type: text, description: "Producer version identifier."}
+          - {name: profile, type: text, description: "Named profile/config used."}
+          - {name: config_hash, type: text, description: "Hash of the effective producer configuration."}
+          - {name: started_at, type: timestamp, description: "UTC timestamp when the activity started."}
+          - {name: completed_at, type: timestamp, description: "UTC timestamp when the activity finished, if it did."}
+          - {name: status, type: enum, description: "Activity lifecycle state.", values: [running, completed, failed]}
+          - {name: error_kind, type: text, description: "Redaction-safe error classification if status is failed."}
+        indexes:
+          - name: pk_provenance_activities
+            columns: [activity_id]
+            unique: true
+          - name: idx_provenance_activities_kind
+            columns: [activity_kind]
+
+      - name: evidence_occurrences
+        description: >
+          Immutable normalized evidence occurrence, exact and
+          content-addressed. Rows reject update/delete once inserted. See the
+          Target Data Contract in
+          plans/2026-07/10-engine-improvements/plan.md for the occurrence-ID
+          derivation and encoding rules.
+        exposures: [sqlite]
+        columns:
+          - {name: occurrence_id, type: text, description: "Stable content-addressed occurrence ID (evo_ plus a sha256 hex digest)."}
+          - {name: revision_id, type: text, description: "Source revision this occurrence was generated from.", ref: corpus_state.source_revisions.revision_id}
+          - {name: first_activity_id, type: text, description: "Activity that first produced this occurrence (first-writer-wins).", ref: corpus_state.provenance_activities.activity_id}
+          - {name: evidence_kind, type: enum, description: "Logical evidence kind normalized by this occurrence.", values: [document_object, media_asset]}
+          - {name: logical_id, type: text, description: "Current-catalog logical row ID this occurrence was generated for at creation time (e.g. object_id or asset_id)."}
+          - {name: producer_object_key, type: text, description: "Producer-assigned stable key for this object within its source (e.g. paragraph index)."}
+          - {name: object_type, type: text, description: "Normalized object type (e.g. paragraph, image)."}
+          - {name: content_text, type: text, description: "Full normalized content text, when applicable."}
+          - {name: content_sha256, type: text, description: "SHA-256 of the normalized content driving this occurrence's identity."}
+          - {name: locator_json, type: json, description: "Typed locator (page, bbox, offsets) when known."}
+          - {name: attrs_json, type: json, description: "Additional occurrence attributes."}
+          - {name: created_at, type: timestamp, description: "UTC timestamp when this occurrence row was first inserted."}
+        indexes:
+          - name: pk_evidence_occurrences
+            columns: [occurrence_id]
+            unique: true
+          - name: idx_evidence_occurrences_revision
+            columns: [revision_id]
+          - name: idx_evidence_occurrences_logical
+            columns: [evidence_kind, logical_id]
+
+      - name: activity_occurrences
+        description: >
+          Append-only activity-to-occurrence output edges. On dedupe, the
+          occurrence keeps its original first_activity_id while later
+          activities record their own output edge here.
+        exposures: [sqlite]
+        columns:
+          - {name: edge_id, type: text, description: "Stable edge ID."}
+          - {name: activity_id, type: text, description: "Producing activity.", ref: corpus_state.provenance_activities.activity_id}
+          - {name: occurrence_id, type: text, description: "Produced occurrence.", ref: corpus_state.evidence_occurrences.occurrence_id}
+          - {name: created_at, type: timestamp, description: "UTC timestamp when this edge was recorded."}
+        indexes:
+          - name: pk_activity_occurrences
+            columns: [edge_id]
+            unique: true
+          - name: idx_activity_occurrences_activity_occurrence
+            columns: [activity_id, occurrence_id]
+            unique: true

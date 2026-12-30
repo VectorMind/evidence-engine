@@ -25,16 +25,26 @@ from even.db import catalog_connection, ensure_wal, journal_mode, state_connecti
 from even.paths import catalog_path, state_path
 
 
-CATALOG_SCHEMA_VERSION = "0.11"
-CATALOG_USER_VERSION = 11
-"""Current, rebuildable store version -- entity/review tables removed (moved
-to the state store). ``LEGACY_CATALOG_USER_VERSION`` is the pre-split
-monolith this version migrates from."""
+CATALOG_SCHEMA_VERSION = "0.12"
+CATALOG_USER_VERSION = 12
+"""Current, rebuildable store version -- ``document_objects``/``media_assets``
+gained an ``occurrence_id`` pin column in Milestone 2. ``LEGACY_CATALOG_USER_VERSION``
+is the pre-split monolith the v10 migration still migrates from."""
 
 LEGACY_CATALOG_USER_VERSION = 10
 
-STATE_SCHEMA_VERSION = "0.1"
-STATE_USER_VERSION = 1
+STATE_SCHEMA_VERSION = "0.2"
+STATE_USER_VERSION = 2
+"""Durable state store version -- Milestone 2 added the immutable evidence
+ledger (``source_revisions``, ``provenance_activities``,
+``evidence_occurrences``, ``activity_occurrences``) and
+``entity_evidence_links.logical_ref``. Unlike the current store, the state
+store never resets forward: an existing store at an older version is migrated
+additively in place (see ``_migrate_state_schema_forward``), since its schema
+changes are purely additive and its rows must never be wiped."""
+
+STATE_INVARIANT_TABLES = ("source_revisions", "evidence_occurrences")
+"""State tables whose rows reject UPDATE/DELETE once inserted (append/insert-only)."""
 
 ENTITY_TABLE_NAMES = (
     "entities",
@@ -206,6 +216,8 @@ def _create_or_check_store(
                 ensure_wal(path)
                 status_before = _status_report(path, dataset, user_version, connection_factory)
             return {**status_before, "created": False}
+        if dataset == "corpus_state" and status_before["status"] in {"stale", "incomplete"}:
+            return _migrate_state_schema_forward(path, connection_factory, user_version)
         return {
             "status": "reset_required",
             "created": False,
@@ -227,6 +239,9 @@ def _create_or_check_store(
                 "expected_user_version": user_version,
             }
         _apply_schema(conn, tables, user_version=user_version, dataset=dataset)
+        if dataset == "corpus_state":
+            _apply_state_invariants(conn)
+            conn.commit()
     ensure_wal(path)
     return {
         "status": "created",
@@ -237,6 +252,50 @@ def _create_or_check_store(
         "table_count": len(tables),
         "journal_mode": journal_mode(path),
     }
+
+
+def _migrate_state_schema_forward(
+    path: Path, connection_factory: ConnectionFactory, target_version: int
+) -> dict[str, Any]:
+    """Additively migrate an existing, older-version state store in place.
+
+    The state store's schema changes are purely additive (new tables/columns
+    declared alongside existing ones in ``catalog.yaml``); it is never wiped
+    and never reset. Applying the current schema is safe even against an
+    older store because table/index creation is ``IF NOT EXISTS`` and no
+    existing table is dropped or rewritten.
+    """
+
+    tables = load_catalog_tables("corpus_state")
+    migration_id = f"state_schema_to_v{target_version}"
+    started_at = _iso_now()
+    with connection_factory() as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        before_version = _user_version(conn)
+        _apply_schema(conn, tables, user_version=target_version, dataset="corpus_state")
+        _apply_state_invariants(conn)
+        conn.execute(
+            """
+            INSERT INTO "schema_migrations"
+            (migration_id, description, checksum, status, started_at, completed_at, detail_json)
+            VALUES (?, ?, ?, 'completed', ?, ?, ?)
+            ON CONFLICT(migration_id) DO UPDATE SET
+                status = excluded.status,
+                completed_at = excluded.completed_at
+            """,
+            (
+                migration_id,
+                f"Additively bring the durable state store schema from v{before_version} to v{target_version}.",
+                hashlib.sha256(migration_id.encode("utf-8")).hexdigest()[:16],
+                started_at,
+                started_at,
+                json.dumps({"from_version": before_version, "to_version": target_version}),
+            ),
+        )
+        conn.commit()
+    ensure_wal(path)
+    status_after = _status_report(path, "corpus_state", target_version, connection_factory)
+    return {**status_after, "created": False, "migrated": True}
 
 
 def _create_or_check_current() -> dict[str, Any]:
@@ -805,9 +864,20 @@ def catalog_status_report() -> dict[str, Any]:
 
 
 def state_status_report() -> dict[str, Any]:
-    """Return structured status for the durable state store."""
+    """Return structured status for the durable state store.
 
-    return _status_report(state_path(), "corpus_state", STATE_USER_VERSION, state_connection)
+    Includes occurrence retention/collectibility counts (OP-014) when the
+    ledger tables are present, so state growth is visible from day one.
+    """
+
+    report = _status_report(state_path(), "corpus_state", STATE_USER_VERSION, state_connection)
+    if report["status"] in {"current"} and "evidence_occurrences" not in report.get(
+        "missing_tables", []
+    ):
+        from even.ledger import occurrence_collectibility_report
+
+        report["occurrences"] = occurrence_collectibility_report()
+    return report
 
 
 def workspace_status_report() -> dict[str, Any]:
@@ -904,6 +974,28 @@ def _apply_schema(
             conn.execute(_create_index_sql(table.name, index))
     conn.execute(f"PRAGMA user_version = {user_version}")
     conn.commit()
+
+
+def _apply_state_invariants(conn: sqlite3.Connection) -> None:
+    """Create triggers rejecting UPDATE/DELETE on append/insert-only state tables.
+
+    ``source_revisions`` and ``evidence_occurrences`` rows are immutable once
+    inserted, per the Database Invariants and occurrence-ID rules in
+    plan.md/spec.md. ``IF NOT EXISTS`` keeps this idempotent across repeated
+    schema application and the additive forward migration.
+    """
+
+    for table in STATE_INVARIANT_TABLES:
+        for verb in ("UPDATE", "DELETE"):
+            conn.execute(
+                f"""
+                CREATE TRIGGER IF NOT EXISTS "trg_{table}_no_{verb.lower()}"
+                BEFORE {verb} ON "{table}"
+                BEGIN
+                    SELECT RAISE(ABORT, '{table} rows are immutable');
+                END
+                """
+            )
 
 
 def _create_table_sql(table: Table, *, dataset: str) -> str:

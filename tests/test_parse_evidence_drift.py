@@ -1,33 +1,30 @@
-"""Milestone 0/1 trust-gap regression proof.
+"""Milestone 2 proof: accepted evidence links survive reparse and wipe.
 
-Proves the exact defect `plans/2026-07/10-engine-improvements/plan.md`
-Milestone 0 requires: today, an accepted `entity_evidence_links` row stores a
-current-state ref (`corpus_cache.document_objects.<object_id>`), and
-`object_id` is derived only from `doc_id` (`even.parse._stable_id("obj",
-doc_id, "paragraph", "0")`), never from content. Reparsing a changed source
-deletes and re-inserts the `document_objects` row under the *same*
-`object_id`, so an accepted link silently resolves to the new content.
+Milestone 0 proved the exact defect this packet exists to fix: an accepted
+`entity_evidence_links` row stored a current-state ref
+(`corpus_cache.document_objects.<object_id>`), and `object_id` is derived only
+from `doc_id` (`even.parse._stable_id("obj", doc_id, "paragraph", "0")`),
+never from content -- so reparsing a changed source silently changed what an
+accepted link resolved to. Milestone 1 fixed wipe-protection for the
+entity/link rows themselves by moving them into the separate `state.sqlite`
+store; the evidence they pointed at (`document_objects`) still lived only in
+the wipeable current store.
 
-Milestone 1 fixed half of the original wipe-protection gap: entity/review
-rows now live in the physically separate `state/state.sqlite` store, so
-ordinary `catalog wipe` can no longer delete them
-(`test_ordinary_wipe_preserves_entity_and_link_rows`, no longer xfail). The
-narrower remaining gap -- accepted evidence itself still lives only in the
-wipeable current store, so it stops hydrating once wiped -- is proven by
-`test_ordinary_wipe_still_loses_evidence_hydration_until_occurrence_ledger`
-and closes with Milestone 2's immutable `evidence_occurrences` ledger.
+Milestone 2 closes both gaps with the immutable `evidence_occurrences` ledger
+(OP-002) and pin-at-write links (OP-003): `add_link` now resolves its input
+ref, and if the resolved row carries a pinned `occurrence_id`, stores the
+exact `corpus_state.evidence_occurrences.<occurrence_id>` coordinate as
+`evidence_ref` -- keeping the original input as `logical_ref` for explicit
+current-state reads. The two tests below (documents and media) prove:
 
-The still-failing tests are written as plain assertions of the desired
-(target) behavior and are expected to fail against today's implementation for
-exactly that reason. They are marked ``xfail(strict=True)`` so the suite stays
-green; the milestone that lands the fix must remove the marker.
-`strict=True` makes an unexpected pass fail loudly, so the marker cannot be
-forgotten.
-
-Only ``text_preview`` is asserted for content drift: `document_objects` has no
-content-hash or locator columns yet (those arrive with Milestone 2's
-`evidence_occurrences` table), so a hash/locator assertion is not possible
-until that milestone.
+- the *link's* pinned evidence keeps resolving to the reviewed content after
+  the current-catalog row is overwritten by a later reparse/reinspect (the
+  raw current-catalog ref, resolved directly, correctly reflects the new
+  current content instead -- following current state is an explicit read,
+  never implicit);
+- the pinned evidence survives an ordinary `catalog wipe` (which never
+  touches `state/state.sqlite`), while the raw current-catalog ref stops
+  resolving (rebuilt catalog rows are a separate concern from Milestone 2).
 """
 
 from __future__ import annotations
@@ -82,15 +79,6 @@ def _write_revision(source_item_id: str, *, source_sha256: str, text_preview: st
     return _stable_id("obj", doc_id, "paragraph", "0")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Milestone 0 trust-gap proof: entity links pin a mutable "
-        "document_objects row today, so reparsing revision B overwrites the "
-        "content an accepted link resolves to. Fixed by Milestone 1/2 "
-        "occurrence pinning (OP-003); see plan.md."
-    ),
-)
 def test_accepted_link_survives_reparse_to_changed_source(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -100,13 +88,17 @@ def test_accepted_link_survives_reparse_to_changed_source(
     object_id = _write_revision(
         source_item_id, source_sha256="sha-revision-a", text_preview="revision A content"
     )
-    ref = evidence_ref("document_objects", object_id)
+    logical_ref = evidence_ref("document_objects", object_id)
 
     created = add_entity("Northwind Salvage", AddEntityOptions(kind="organization"))
     entity_id = created["entity_id"]
-    link_result = add_link(entity_id, ref, AddLinkOptions())
+    link_result = add_link(entity_id, logical_ref, AddLinkOptions())
     assert link_result["status"] == "ok"
     link_id = link_result["link_id"]
+    # Pin-at-write (OP-003): the link's stored evidence_ref is the exact
+    # occurrence, not the mutable document_objects coordinate it was given.
+    assert link_result["evidence_ref"].startswith("corpus_state.evidence_occurrences.")
+    assert link_result["logical_ref"] == logical_ref
 
     review_result = review_target(link_id, "accept")
     assert review_result["status"] == "ok"
@@ -114,18 +106,20 @@ def test_accepted_link_survives_reparse_to_changed_source(
     reparsed_object_id = _write_revision(
         source_item_id, source_sha256="sha-revision-b", text_preview="revision B content"
     )
-    assert reparsed_object_id == object_id  # object_id is content-independent today
+    assert reparsed_object_id == object_id  # object_id is content-independent, as before
 
-    hydrated = resolve_ref(ref)
-    assert hydrated is not None
-    assert hydrated["text_preview"] == "revision A content", (
-        "accepted link must keep resolving to the reviewed revision A content, "
-        "not whatever the current reparse wrote"
-    )
+    # Following current state is an explicit read: the raw logical coordinate
+    # now correctly reflects revision B, the current content.
+    current = resolve_ref(logical_ref)
+    assert current is not None
+    assert current["text_preview"] == "revision B content"
 
+    # The accepted link's pinned evidence still resolves to revision A.
     shown = show_entity(entity_id)
     shown_link = next(link for link in shown["links"] if link["link_id"] == link_id)
-    assert shown_link["evidence"]["text_preview"] == "revision A content"
+    assert shown_link["evidence"]["content_text"] == "revision A content"
+    assert shown_link["logical_ref_status"] == "orphaned"
+    assert shown_link["current_evidence"] is None
 
 
 def test_ordinary_wipe_preserves_entity_and_link_rows(
@@ -164,21 +158,18 @@ def test_ordinary_wipe_preserves_entity_and_link_rows(
     assert shown_link["link_status"] == "accepted"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Remaining Milestone 0 trust-gap proof, narrowed after Milestone 1: "
-        "entity/link rows now survive ordinary wipe (see "
-        "test_ordinary_wipe_preserves_entity_and_link_rows), but the evidence "
-        "an accepted link points at (document_objects) still lives only in "
-        "the wipeable current store, so it stops hydrating once wiped. Fixed "
-        "by Milestone 2's immutable evidence_occurrences ledger (OP-002); "
-        "see plan.md."
-    ),
-)
-def test_ordinary_wipe_still_loses_evidence_hydration_until_occurrence_ledger(
+def test_ordinary_wipe_preserves_accepted_evidence_hydration(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Milestone 2 proof: pinned evidence survives ordinary catalog wipe.
+
+    Before this milestone, an accepted link's evidence_ref pointed at
+    `document_objects`, which lives only in the wipeable current store, so it
+    stopped hydrating once wiped. `add_link` now pins the exact
+    `evidence_occurrences` row instead, which lives in the protected state
+    store untouched by ordinary wipe -- see OP-002/OP-003 in plan.md.
+    """
+
     from even.catalog import wipe_catalog
 
     monkeypatch.chdir(tmp_path)
@@ -201,3 +192,72 @@ def test_ordinary_wipe_still_loses_evidence_hydration_until_occurrence_ledger(
     assert shown_link["evidence"] is not None, (
         "accepted evidence must still hydrate after ordinary catalog wipe"
     )
+    assert shown_link["evidence"]["content_text"] == "revision A content"
+    # The raw current-catalog coordinate the link was originally given is
+    # gone -- ordinary wipe rebuilds the current store, not the state store.
+    assert shown_link["logical_ref_status"] == "missing"
+
+
+def test_accepted_link_survives_media_reinspect_to_changed_source(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Milestone 2 proof, media evidence: mirrors the document-evidence test above.
+
+    `media inspect` re-running against a changed image overwrites
+    `media_assets`/`image_metadata` under the same content-independent
+    `asset_id` (`even.media._asset_id` is derived only from `source_item_id`),
+    so an accepted link to a media asset had the identical drift defect. The
+    fix is the same pin-at-write mechanism, keyed off the source's inventoried
+    `source_sha256` rather than document text.
+    """
+
+    pil = pytest.importorskip("PIL.Image")
+
+    from even.media import InspectOptions, inspect_folder_to_catalog
+
+    monkeypatch.chdir(tmp_path)
+    data = tmp_path / "data"
+    data.mkdir()
+    image_path = data / "square.png"
+    pil.new("RGB", (16, 16), color=(200, 10, 10)).save(image_path)
+
+    result = inspect_folder_to_catalog(data, InspectOptions(thumbnails=False))
+    assert result["status"] == "ok"
+
+    import sqlite3
+
+    with sqlite3.connect(catalog_path()) as conn:
+        asset_id, occurrence_id_a = conn.execute(
+            "SELECT asset_id, occurrence_id FROM media_assets"
+        ).fetchone()
+    assert occurrence_id_a is not None
+    ref = evidence_ref("media_assets", asset_id)
+
+    created = add_entity("Northwind Salvage", AddEntityOptions(kind="organization"))
+    entity_id = created["entity_id"]
+    link_result = add_link(entity_id, ref, AddLinkOptions())
+    assert link_result["evidence_ref"] == evidence_ref(
+        "evidence_occurrences", occurrence_id_a, dataset="corpus_state"
+    )
+    link_id = link_result["link_id"]
+    assert review_target(link_id, "accept")["status"] == "ok"
+
+    # Overwrite the source file with different bytes/content, then reinspect.
+    pil.new("RGB", (16, 16), color=(10, 200, 10)).save(image_path)
+    result = inspect_folder_to_catalog(data, InspectOptions(thumbnails=False))
+    assert result["status"] == "ok"
+
+    with sqlite3.connect(catalog_path()) as conn:
+        reinspected_asset_id, occurrence_id_b = conn.execute(
+            "SELECT asset_id, occurrence_id FROM media_assets"
+        ).fetchone()
+    assert reinspected_asset_id == asset_id  # asset_id is content-independent, as before
+    assert occurrence_id_b != occurrence_id_a
+
+    shown = show_entity(entity_id)
+    shown_link = next(link for link in shown["links"] if link["link_id"] == link_id)
+    assert shown_link["evidence"]["occurrence_id"] == occurrence_id_a, (
+        "accepted link must keep resolving to the reviewed image's occurrence, "
+        "not whatever the current reinspect wrote"
+    )
+    assert shown_link["logical_ref_status"] == "orphaned"

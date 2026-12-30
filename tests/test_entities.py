@@ -128,9 +128,14 @@ def test_add_link_accepts_ref_to_real_media_asset(monkeypatch: pytest.MonkeyPatc
     shown = show_entity(entity_id)
     assert len(shown["links"]) == 1
     link = shown["links"][0]
-    assert link["evidence_ref"] == ref
+    # Pin-at-write (OP-003): evidence_ref is the exact pinned occurrence;
+    # logical_ref keeps the current-catalog coordinate the caller passed in.
+    assert link["evidence_ref"].startswith("corpus_state.evidence_occurrences.")
+    assert link["logical_ref"] == ref
     assert link["link_role"] == "visual_match"
-    assert link["evidence"]["asset_id"] == asset_id
+    assert link["evidence"]["logical_id"] == asset_id
+    assert link["current_evidence"]["asset_id"] == asset_id
+    assert link["logical_ref_status"] == "current"
 
 
 def test_review_target_updates_entity_review_status() -> None:
