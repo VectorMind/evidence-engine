@@ -35,3 +35,7 @@ time-bounded planning packets.
 
 When a plan changes during implementation, update the packet folder so the
 spec, plan, implementation notes, and test proof remain consistent.
+
+## Knowledge stays in the repository
+
+Merge what an agent learns into this repository's own documentation and knowledge, in the same change. Do not keep it in separate memory files of an agent. They are hard to maintain, and other computers and agents do not see them.
