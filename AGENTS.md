@@ -1,5 +1,13 @@
 # Agent Guidance
 
+## Status: Experimental
+
+Do not use `even search` for a question whose answer matters. Text and semantic
+search cover only the first 500 characters of each document (measured
+2026-12-19). Read the source files directly for such work. Remove this section,
+the README notice and `SEARCH_NOTICE` in `src/even/cli.py` only after Milestones 3
+and 8 of `plans/2026-07/10-engine-improvements` are proven.
+
 ## Spec And Planning Workflow
 
 Use `specifications/` for stable, spec-driven requirements and `plans/` for
